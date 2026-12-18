@@ -140,18 +140,6 @@ button,input,textarea,select{font:inherit;color:inherit}
 .chat-head-left{display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--fg-2)}
 .chat-head-right{display:flex;align-items:center;gap:6px}
 
-.settings-panel{display:none;flex-shrink:0;padding:14px 20px;background:var(--surface);border-bottom:1px solid var(--border)}
-.settings-panel.open{display:block}
-.settings-inner{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
-.s-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
-@media(max-width:720px){.s-grid{grid-template-columns:1fr 1fr}}
-.s-field label{display:flex;justify-content:space-between;font-size:11.5px;color:var(--fg-2);margin-bottom:5px}
-.s-field textarea,.s-field input[type="number"]{width:100%;background:var(--bg);border:1px solid var(--border-strong);border-radius:7px;padding:7px 10px;font-size:12.5px;outline:none}
-.s-field textarea:focus,.s-field input[type="number"]:focus{border-color:var(--fg-2)}
-.s-field input[type="range"]{width:100%;accent-color:var(--fg);cursor:pointer}
-.switch-wrap{display:flex;align-items:center;gap:8px;height:32px;font-size:12.5px;color:var(--fg);cursor:pointer;user-select:none}
-.switch-wrap input{width:15px;height:15px;accent-color:var(--fg);cursor:pointer}
-
 .chat-scroll{flex:1;overflow-y:auto;padding:24px 20px 16px}
 .chat-col{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
 
@@ -269,47 +257,12 @@ button,input,textarea,select{font:inherit;color:inherit}
       <div class="chat-head">
         <div class="chat-head-left">
           <span id="active_model_lbl">Qwen4-35B-A3B</span>
-          <span id="think_badge" class="status-chip" style="padding:2px 8px;font-size:11px">Thinking: Вкл</span>
         </div>
         <div class="chat-head-right">
-          <button id="btn_settings" class="btn icon" onclick="toggleSettings()" title="Настройки генерации">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
-            Настройки
-          </button>
           <button class="btn icon" onclick="clearChat()" title="Новый диалог">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
             Очистить
           </button>
-        </div>
-      </div>
-
-      <div id="settings_panel" class="settings-panel">
-        <div class="settings-inner">
-          <div class="s-field">
-            <label><span>Системный промпт</span></label>
-            <textarea id="sys_prompt" rows="2" placeholder="Инструкция для модели...">Ты точный и лаконичный технический ассистент. Отвечай по-русски.</textarea>
-          </div>
-          <div class="s-grid">
-            <div class="s-field">
-              <label><span>Температура</span><span id="temp_val" class="num">0.70</span></label>
-              <input id="temp" type="range" min="0" max="2" step="0.05" value="0.7" oninput="document.getElementById('temp_val').textContent=Number(this.value).toFixed(2)">
-            </div>
-            <div class="s-field">
-              <label><span>Top-P</span><span id="topp_val" class="num">0.95</span></label>
-              <input id="top_p" type="range" min="0.05" max="1" step="0.05" value="0.95" oninput="document.getElementById('topp_val').textContent=Number(this.value).toFixed(2)">
-            </div>
-            <div class="s-field">
-              <label><span>Max Tokens</span></label>
-              <input id="max_tokens" type="number" class="num" min="64" max="16384" step="64" value="1024">
-            </div>
-            <div class="s-field">
-              <label><span>Режим ответа</span></label>
-              <label class="switch-wrap">
-                <input id="enable_thinking" type="checkbox" checked onchange="syncThinkBadge()">
-                <span>Рассуждения</span>
-              </label>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -539,16 +492,6 @@ function toggleLogs(){
   document.getElementById('log_arrow').textContent = logsOpen ? 'Скрыть' : 'Показать';
   if(logsOpen) refreshLogs();
 }
-function toggleSettings(){
-  const p = document.getElementById('settings_panel');
-  const b = document.getElementById('btn_settings');
-  const open = p.classList.toggle('open');
-  b.classList.toggle('active', open);
-}
-function syncThinkBadge(){
-  const on = document.getElementById('enable_thinking').checked;
-  document.getElementById('think_badge').textContent = 'Thinking: ' + (on ? 'Вкл' : 'Выкл');
-}
 function usePrompt(txt){
   const inp = document.getElementById('chat_input');
   inp.value = txt;
@@ -585,22 +528,16 @@ async function sendMessage(){
   list.appendChild(uRow);
   historyMsgs.push({role:'user', content:text});
 
-  const msgs = [];
-  const sys = document.getElementById('sys_prompt').value.trim();
-  if(sys) msgs.push({role:'system', content:sys});
-  msgs.push(...historyMsgs);
-
-  const thinking = document.getElementById('enable_thinking').checked;
+  const msgs = [...historyMsgs];
   const payload = {
     model: 'local-model',
     messages: msgs,
-    temperature: parseFloat(document.getElementById('temp').value),
-    top_p: parseFloat(document.getElementById('top_p').value),
-    max_tokens: parseInt(document.getElementById('max_tokens').value, 10) || 1024,
+    temperature: 0.7,
+    top_p: 0.95,
+    max_tokens: 2048,
     stream: true,
     stream_options: {include_usage: true},
-    timings_per_token: true,
-    chat_template_kwargs: {enable_thinking: thinking}
+    timings_per_token: true
   };
 
   const aRow = document.createElement('div');
