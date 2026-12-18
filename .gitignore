@@ -2,6 +2,8 @@ external/llama.cpp/
 build/
 results/
 .cache/
+__pycache__/
+*.pyc
 .DS_Store
 *.swp
 *.swo
