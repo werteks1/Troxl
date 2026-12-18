@@ -1,26 +1,64 @@
 #pragma once
 
+#include "engine/hardware/CPUDiscovery.hpp"
+#include "engine/hardware/GPUDiscovery.hpp"
+#include "engine/memory/MemoryManager.hpp"
+#include "engine/model/ModelInspector.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace engine::scheduler {
 
 struct PlacementConfig {
+    std::string name;
+    std::string strategy = "moe_cache"; // "moe_cache", "static_ncmoe", "full_gpu"
     int n_gpu_layers = 99;
     int n_cpu_moe = 0;
-    std::string split_mode = "layer";
-    std::string tensor_split;
-    std::vector<std::string> override_tensors;
+    bool cpu_moe_all = false;           // -cmoe
+    int moe_cache_mib = 0;              // -1 = --moe-cache-fit, 0 = off, >0 = explicit MiB
+    double moe_cache_cpu_share = 0.0;
+    std::string load_mode = "auto";     // "dio" or "auto"
+    std::uint64_t context_size = 16384;
+    std::uint32_t ubatch_size = 512;
+    std::uint32_t batch_size = 2048;
+    int parallel = 1;
     std::string cache_type_k = "q8_0";
     std::string cache_type_v = "q8_0";
     bool flash_attn = true;
-    int threads = 6;
+    int threads = 5;
+    int threads_batch = 6;
+    std::string cpu_range;
+    bool cpu_strict = false;
+    std::string spec_type;              // e.g. "draft-mtp"
+    int spec_draft_n_max = 2;
+
+    // Зарезервировано для 2-GPU (Этап 3)
+    std::string split_mode = "layer";
+    std::string tensor_split;
+    std::vector<std::string> override_tensors;
+
+    memory::MemoryPlan estimated_memory;
+
+    std::vector<std::string> to_llama_server_args() const;
+    nlohmann::json to_json() const;
+    static PlacementConfig from_json(const nlohmann::json& j);
 };
 
 class PlacementPlanner {
 public:
-    // TODO (v0.3): генерация допустимых конфигураций с учётом бюджетов памяти и стоимости PCIe-передач.
-    std::vector<PlacementConfig> generate_candidates() const;
+    static std::vector<PlacementConfig> generate_candidates(
+        const model::ModelMetadata& meta,
+        const std::vector<hardware::GpuInfo>& gpus,
+        const hardware::CpuInfo& cpu,
+        std::uint64_t context_size = 16384,
+        const std::string& goal = "performance");
+
+    static std::optional<PlacementConfig> oom_fallback(const PlacementConfig& failed_cfg);
 };
 
 } // namespace engine::scheduler

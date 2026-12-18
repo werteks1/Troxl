@@ -84,4 +84,8 @@ if(ENGINE_BUILD_TESTS)
     add_executable(test_gguf_parser tests/test_gguf_parser.cpp)
     target_link_libraries(test_gguf_parser PRIVATE engine_core)
     add_test(NAME gguf_parser_test COMMAND test_gguf_parser)
+
+    add_executable(test_planner tests/test_planner.cpp)
+    target_link_libraries(test_planner PRIVATE engine_core)
+    add_test(NAME planner_test COMMAND test_planner)
 endif()

@@ -1,7 +1,11 @@
 #include "engine/model/ModelInspector.hpp"
 
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -169,8 +173,11 @@ bool is_interesting_key(const std::string& key) {
         ".embedding_length",
         ".attention.head_count",
         ".attention.head_count_kv",
+        ".attention.key_length",
+        ".attention.value_length",
         ".expert_count",
         ".expert_used_count",
+        ".nextn_predict_layers",
     };
     for (const char* s : suffixes) {
         const std::size_t slen = std::strlen(s);
@@ -180,7 +187,8 @@ bool is_interesting_key(const std::string& key) {
     }
     if (key.find("full_attention") != std::string::npos ||
         key.find("interval") != std::string::npos ||
-        key.find("ssm") != std::string::npos) {
+        key.find("ssm") != std::string::npos ||
+        key.find("nextn") != std::string::npos) {
         return true;
     }
     return false;
@@ -269,7 +277,6 @@ ParsedValue read_gguf_value(std::ifstream& in, GgufValueType type) {
         case GgufValueType::ARRAY: {
             const auto elem_type = static_cast<GgufValueType>(read_le<std::uint32_t>(in));
             const auto len = read_le<std::uint64_t>(in);
-            // Для массивов строк пропускаем без загрузки в память; для коротких скалярных массивов можно показать сводку.
             if (elem_type == GgufValueType::STRING) {
                 for (std::uint64_t i = 0; i < len; ++i) {
                     skip_gguf_string(in);
@@ -306,6 +313,171 @@ bool ends_with(const std::string& s, const std::string& suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+int extract_block_index(const std::string& tensor_name) {
+    if (tensor_name.rfind("blk.", 0) != 0) {
+        return -1;
+    }
+    const auto dot2 = tensor_name.find('.', 4);
+    if (dot2 == std::string::npos) {
+        return -1;
+    }
+    try {
+        return std::stoi(tensor_name.substr(4, dot2 - 4));
+    } catch (...) {
+        return -1;
+    }
+}
+
+void read_shard_tensors(const std::string& path,
+                        ModelMetadata& meta,
+                        bool parse_kvs,
+                        std::set<int>& attn_blocks,
+                        std::set<int>& mtp_blocks) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        throw std::runtime_error("Failed to open GGUF file: " + path);
+    }
+
+    char magic[4]{};
+    in.read(magic, 4);
+    if (!in || std::memcmp(magic, "GGUF", 4) != 0) {
+        throw std::runtime_error("Not a valid GGUF file (bad magic): " + path);
+    }
+
+    const auto version = read_le<std::uint32_t>(in);
+    if (version < 2 || version > 3) {
+        throw std::runtime_error("Unsupported GGUF version: " + std::to_string(version));
+    }
+
+    const auto shard_tensors = read_le<std::uint64_t>(in);
+    const auto shard_kvs = read_le<std::uint64_t>(in);
+
+    if (parse_kvs) {
+        meta.gguf_version = version;
+        meta.kv_count = shard_kvs;
+    }
+    meta.tensor_count += shard_tensors;
+
+    std::map<std::string, ParsedValue> parsed_kvs;
+    for (std::uint64_t i = 0; i < shard_kvs; ++i) {
+        const std::string key = read_gguf_string(in);
+        const auto val_type = static_cast<GgufValueType>(read_le<std::uint32_t>(in));
+        if (parse_kvs && is_interesting_key(key)) {
+            parsed_kvs.emplace(key, read_gguf_value(in, val_type));
+        } else {
+            skip_gguf_value(in, val_type);
+        }
+    }
+
+    if (parse_kvs) {
+        if (auto it = parsed_kvs.find("general.architecture"); it != parsed_kvs.end() && it->second.has_string) {
+            meta.architecture = it->second.str_val;
+        }
+        if (auto it = parsed_kvs.find("general.name"); it != parsed_kvs.end() && it->second.has_string) {
+            meta.name = it->second.str_val;
+        }
+
+        const std::string prefix = meta.architecture.empty() ? std::string() : (meta.architecture + ".");
+        for (const auto& [k, v] : parsed_kvs) {
+            auto match_key = [&](const std::string& suffix) {
+                return (!prefix.empty() && k == prefix + suffix) || (prefix.empty() && ends_with(k, "." + suffix));
+            };
+            if (v.has_uint) {
+                if (match_key("block_count")) meta.block_count = v.uint_val;
+                else if (match_key("context_length")) meta.context_length = v.uint_val;
+                else if (match_key("embedding_length")) meta.embedding_length = v.uint_val;
+                else if (match_key("attention.head_count")) meta.attention_head_count = v.uint_val;
+                else if (match_key("attention.head_count_kv")) meta.attention_head_count_kv = v.uint_val;
+                else if (match_key("attention.key_length")) meta.head_dim_k = v.uint_val;
+                else if (match_key("attention.value_length")) meta.head_dim_v = v.uint_val;
+                else if (match_key("expert_count")) meta.expert_count = v.uint_val;
+                else if (match_key("expert_used_count")) meta.expert_used_count = v.uint_val;
+                else if (match_key("full_attention_interval") || ends_with(k, ".full_attention_interval")) {
+                    meta.full_attention_interval = v.uint_val;
+                } else if (match_key("nextn_predict_layers") || ends_with(k, ".nextn_predict_layers")) {
+                    meta.mtp_layers = v.uint_val;
+                    if (v.uint_val > 0) meta.has_mtp = true;
+                }
+            }
+
+            if (k.find("full_attention") != std::string::npos ||
+                k.find("interval") != std::string::npos ||
+                k.find("ssm") != std::string::npos ||
+                k.find("nextn") != std::string::npos) {
+                meta.extra_keys[k] = v.display;
+            }
+        }
+    }
+
+    meta.tensors.reserve(meta.tensors.size() + static_cast<std::size_t>(shard_tensors));
+    for (std::uint64_t i = 0; i < shard_tensors; ++i) {
+        TensorInfo t;
+        t.name = read_gguf_string(in);
+        const auto n_dims = read_le<std::uint32_t>(in);
+        t.dims.resize(n_dims);
+        for (std::uint32_t d = 0; d < n_dims; ++d) {
+            t.dims[d] = read_le<std::uint64_t>(in);
+        }
+        t.ggml_type = read_le<std::uint32_t>(in);
+        t.type_name = ModelInspector::ggml_type_name(t.ggml_type);
+        t.offset = read_le<std::uint64_t>(in);
+        t.size_bytes = ModelInspector::estimate_tensor_bytes(t.ggml_type, t.dims);
+
+        meta.bytes_by_type[t.type_name] += t.size_bytes;
+        meta.total_tensor_bytes += t.size_bytes;
+
+        const int blk_idx = extract_block_index(t.name);
+        if (t.name.find(".nextn.") != std::string::npos) {
+            meta.has_mtp = true;
+            if (blk_idx >= 0) {
+                mtp_blocks.insert(blk_idx);
+            }
+        }
+        if (t.name.find("attn_k.weight") != std::string::npos && blk_idx >= 0) {
+            attn_blocks.insert(blk_idx);
+        }
+
+        if (t.name.find("per_layer_token_embd") != std::string::npos) {
+            meta.ple_tensor_bytes += t.size_bytes;
+        } else if (t.name.find("_exps") != std::string::npos) {
+            meta.expert_tensor_bytes += t.size_bytes;
+            ++meta.expert_tensor_count;
+        } else {
+            meta.trunk_tensor_bytes += t.size_bytes;
+        }
+
+        meta.tensors.push_back(std::move(t));
+    }
+}
+
+std::vector<std::string> find_sibling_shards(const std::string& gguf_path) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> siblings;
+    const fs::path p(gguf_path);
+    const std::string fname = p.filename().string();
+    static const std::regex shard_re(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)");
+    std::smatch m;
+    if (!std::regex_match(fname, m, shard_re)) {
+        return siblings;
+    }
+    const std::string stem = m[1].str();
+    const int idx = std::stoi(m[2].str());
+    const int total = std::stoi(m[3].str());
+    if (idx != 1 || total <= 1) {
+        return siblings;
+    }
+    for (int i = 2; i <= total; ++i) {
+        std::ostringstream oss;
+        oss << stem << "-" << std::setw(5) << std::setfill('0') << i
+            << "-of-" << std::setw(5) << std::setfill('0') << total << ".gguf";
+        const fs::path sib = p.parent_path() / oss.str();
+        if (fs::exists(sib)) {
+            siblings.push_back(sib.string());
+        }
+    }
+    return siblings;
+}
+
 } // namespace
 
 std::string ModelInspector::ggml_type_name(std::uint32_t type_id) {
@@ -329,103 +501,52 @@ std::uint64_t ModelInspector::estimate_tensor_bytes(std::uint32_t type_id, const
 }
 
 ModelMetadata ModelInspector::inspect(const std::string& gguf_path) {
-    std::ifstream in(gguf_path, std::ios::binary);
-    if (!in.is_open()) {
-        throw std::runtime_error("Failed to open GGUF file: " + gguf_path);
-    }
-
-    char magic[4]{};
-    in.read(magic, 4);
-    if (!in || std::memcmp(magic, "GGUF", 4) != 0) {
-        throw std::runtime_error("Not a valid GGUF file (bad magic): " + gguf_path);
-    }
-
     ModelMetadata meta;
-    meta.gguf_version = read_le<std::uint32_t>(in);
-    if (meta.gguf_version < 2 || meta.gguf_version > 3) {
-        throw std::runtime_error("Unsupported GGUF version: " + std::to_string(meta.gguf_version));
-    }
+    std::set<int> attn_blocks;
+    std::set<int> mtp_blocks;
 
-    meta.tensor_count = read_le<std::uint64_t>(in);
-    meta.kv_count = read_le<std::uint64_t>(in);
+    read_shard_tensors(gguf_path, meta, /*parse_kvs=*/true, attn_blocks, mtp_blocks);
 
-    // Временное хранилище для arch-зависимых ключей (general.architecture может встретиться не первым)
-    std::map<std::string, ParsedValue> parsed_kvs;
-
-    for (std::uint64_t i = 0; i < meta.kv_count; ++i) {
-        const std::string key = read_gguf_string(in);
-        const auto val_type = static_cast<GgufValueType>(read_le<std::uint32_t>(in));
-        if (is_interesting_key(key)) {
-            parsed_kvs.emplace(key, read_gguf_value(in, val_type));
-        } else {
-            skip_gguf_value(in, val_type);
+    const auto siblings = find_sibling_shards(gguf_path);
+    for (const auto& sib : siblings) {
+        try {
+            read_shard_tensors(sib, meta, /*parse_kvs=*/false, attn_blocks, mtp_blocks);
+            ++meta.shard_count;
+        } catch (...) {
+            // Игнорируем недоступные соседние шарды
         }
     }
 
-    if (auto it = parsed_kvs.find("general.architecture"); it != parsed_kvs.end() && it->second.has_string) {
-        meta.architecture = it->second.str_val;
-    }
-    if (auto it = parsed_kvs.find("general.name"); it != parsed_kvs.end() && it->second.has_string) {
-        meta.name = it->second.str_val;
+    if (!mtp_blocks.empty() && meta.mtp_layers == 0) {
+        meta.mtp_layers = mtp_blocks.size();
     }
 
-    const std::string prefix = meta.architecture.empty() ? std::string() : (meta.architecture + ".");
-    for (const auto& [k, v] : parsed_kvs) {
-        if (!prefix.empty() && k.rfind(prefix, 0) == 0) {
-            if (k == prefix + "block_count" && v.has_uint) {
-                meta.block_count = v.uint_val;
-            } else if (k == prefix + "context_length" && v.has_uint) {
-                meta.context_length = v.uint_val;
-            } else if (k == prefix + "embedding_length" && v.has_uint) {
-                meta.embedding_length = v.uint_val;
-            } else if (k == prefix + "attention.head_count" && v.has_uint) {
-                meta.attention_head_count = v.uint_val;
-            } else if (k == prefix + "attention.head_count_kv" && v.has_uint) {
-                meta.attention_head_count_kv = v.uint_val;
-            } else if (k == prefix + "expert_count" && v.has_uint) {
-                meta.expert_count = v.uint_val;
-            } else if (k == prefix + "expert_used_count" && v.has_uint) {
-                meta.expert_used_count = v.uint_val;
-            }
-        } else if (prefix.empty() && v.has_uint) {
-            if (ends_with(k, ".block_count")) meta.block_count = v.uint_val;
-            else if (ends_with(k, ".context_length")) meta.context_length = v.uint_val;
-            else if (ends_with(k, ".embedding_length")) meta.embedding_length = v.uint_val;
-            else if (ends_with(k, ".attention.head_count")) meta.attention_head_count = v.uint_val;
-            else if (ends_with(k, ".attention.head_count_kv")) meta.attention_head_count_kv = v.uint_val;
-            else if (ends_with(k, ".expert_count")) meta.expert_count = v.uint_val;
-            else if (ends_with(k, ".expert_used_count")) meta.expert_used_count = v.uint_val;
-        }
-
-        if (k.find("full_attention") != std::string::npos ||
-            k.find("interval") != std::string::npos ||
-            k.find("ssm") != std::string::npos) {
-            meta.extra_keys[k] = v.display;
-        }
+    // Убираем MTP-блоки из числа обычных attention-блоков
+    for (int mb : mtp_blocks) {
+        attn_blocks.erase(mb);
     }
 
-    meta.tensors.reserve(static_cast<std::size_t>(meta.tensor_count));
-    for (std::uint64_t i = 0; i < meta.tensor_count; ++i) {
-        TensorInfo t;
-        t.name = read_gguf_string(in);
-        const auto n_dims = read_le<std::uint32_t>(in);
-        t.dims.resize(n_dims);
-        for (std::uint32_t d = 0; d < n_dims; ++d) {
-            t.dims[d] = read_le<std::uint64_t>(in);
-        }
-        t.ggml_type = read_le<std::uint32_t>(in);
-        t.type_name = ggml_type_name(t.ggml_type);
-        t.offset = read_le<std::uint64_t>(in);
-        t.size_bytes = estimate_tensor_bytes(t.ggml_type, t.dims);
+    const std::uint64_t trunk_blocks =
+        (meta.block_count > meta.mtp_layers) ? (meta.block_count - meta.mtp_layers) : meta.block_count;
 
-        meta.bytes_by_type[t.type_name] += t.size_bytes;
-        meta.total_tensor_bytes += t.size_bytes;
-        if (t.name.find("_exps") != std::string::npos) {
-            meta.expert_tensor_bytes += t.size_bytes;
-            ++meta.expert_tensor_count;
-        }
+    if (!attn_blocks.empty()) {
+        meta.full_attention_layers = attn_blocks.size();
+    } else if (meta.full_attention_interval > 0 && trunk_blocks > 0) {
+        meta.full_attention_layers = trunk_blocks / meta.full_attention_interval;
+    } else {
+        meta.full_attention_layers = trunk_blocks;
+    }
 
-        meta.tensors.push_back(std::move(t));
+    if (trunk_blocks >= meta.full_attention_layers) {
+        meta.ssm_layers = trunk_blocks - meta.full_attention_layers;
+    }
+
+    // Фолбэк для head_dim_k / head_dim_v
+    if (meta.head_dim_k == 0 && meta.embedding_length > 0 && meta.attention_head_count > 0) {
+        meta.head_dim_k = meta.embedding_length / meta.attention_head_count;
+    }
+    if (meta.head_dim_v == 0) {
+        meta.head_dim_v = meta.head_dim_k;
     }
 
     return meta;

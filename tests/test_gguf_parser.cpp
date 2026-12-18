@@ -72,46 +72,50 @@ int main() {
         std::ofstream out(tmp_path, std::ios::binary);
         out.write("GGUF", 4);
         write_le<std::uint32_t>(out, 3);  // version 3
-        write_le<std::uint64_t>(out, 2);  // tensor_count
+        write_le<std::uint64_t>(out, 4);  // tensor_count
         write_le<std::uint64_t>(out, 11); // kv_count
 
-        write_kv_str(out, "general.architecture", "qwen3moe");
-        write_kv_str(out, "general.name", "Synthetic-Qwen-MoE");
-        write_kv_u32(out, "qwen3moe.block_count", 40);
-        write_kv_u32(out, "qwen3moe.context_length", 262144);
-        write_kv_u32(out, "qwen3moe.embedding_length", 2048);
-        write_kv_u32(out, "qwen3moe.attention.head_count", 16);
-        write_kv_u32(out, "qwen3moe.attention.head_count_kv", 2);
-        write_kv_u32(out, "qwen3moe.expert_count", 256);
-        write_kv_u32(out, "qwen3moe.expert_used_count", 8);
-        write_kv_u32(out, "qwen3moe.full_attention_interval", 4);
-        // Большой массив строк (имитация tokenizer.ggml.tokens) — должен быть пропущен без проблем
+        write_kv_str(out, "general.architecture", "qwen4exp");
+        write_kv_str(out, "general.name", "Synthetic-Qwen4-MoE");
+        write_kv_u32(out, "qwen4exp.block_count", 41);
+        write_kv_u32(out, "qwen4exp.context_length", 262144);
+        write_kv_u32(out, "qwen4exp.embedding_length", 2048);
+        write_kv_u32(out, "qwen4exp.attention.head_count", 16);
+        write_kv_u32(out, "qwen4exp.attention.head_count_kv", 2);
+        write_kv_u32(out, "qwen4exp.expert_count", 256);
+        write_kv_u32(out, "qwen4exp.expert_used_count", 8);
+        write_kv_u32(out, "qwen4exp.full_attention_interval", 4);
         write_kv_str_array(out, "tokenizer.ggml.tokens", {"<bos>", "hello", "world"});
 
-        // Tensor 0: F16 [2048, 2048] -> 2048*2048*2 = 8,388,608 bytes
-        write_tensor(out, "blk.0.attn_q.weight", {2048, 2048}, 1, 0);
-        // Tensor 1: Q4_K [2048, 256] -> (524288 / 256) * 144 = 294,912 bytes
+        // Tensor 0: F16 [2048, 2048] -> 8,388,608 bytes (trunk + full attention block 3)
+        write_tensor(out, "blk.3.attn_k.weight", {2048, 2048}, 1, 0);
+        // Tensor 1: Q4_K [2048, 256] -> 294,912 bytes (expert)
         write_tensor(out, "blk.0.ffn_gate_exps.weight", {2048, 256}, 12, 8388608);
+        // Tensor 2: F16 [1024, 1024] -> 2,097,152 bytes (MTP nextn)
+        write_tensor(out, "blk.40.nextn.eh_proj.weight", {1024, 1024}, 1, 8683520);
+        // Tensor 3: IQ4_NL [1024, 64] -> 36,864 bytes (PLE)
+        write_tensor(out, "per_layer_token_embd.weight", {1024, 64}, 20, 10780672);
     }
 
     const auto meta = engine::model::ModelInspector::inspect(tmp_path.string());
     std::filesystem::remove(tmp_path);
 
     EXPECT_EQ(meta.gguf_version, 3U);
-    EXPECT_EQ(meta.architecture, "qwen3moe");
-    EXPECT_EQ(meta.name, "Synthetic-Qwen-MoE");
-    EXPECT_EQ(meta.block_count, 40U);
-    EXPECT_EQ(meta.context_length, 262144U);
-    EXPECT_EQ(meta.embedding_length, 2048U);
-    EXPECT_EQ(meta.attention_head_count, 16U);
-    EXPECT_EQ(meta.attention_head_count_kv, 2U);
+    EXPECT_EQ(meta.architecture, "qwen4exp");
+    EXPECT_EQ(meta.name, "Synthetic-Qwen4-MoE");
+    EXPECT_EQ(meta.block_count, 41U);
+    EXPECT_EQ(meta.has_mtp, true);
+    EXPECT_EQ(meta.mtp_layers, 1U);
+    EXPECT_EQ(meta.full_attention_layers, 1U);
+    EXPECT_EQ(meta.ssm_layers, 39U);
     EXPECT_EQ(meta.expert_count, 256U);
     EXPECT_EQ(meta.expert_used_count, 8U);
-    EXPECT_EQ(meta.extra_keys.at("qwen3moe.full_attention_interval"), "4");
-    EXPECT_EQ(meta.tensors.size(), 2U);
+    EXPECT_EQ(meta.extra_keys.at("qwen4exp.full_attention_interval"), "4");
+    EXPECT_EQ(meta.tensors.size(), 4U);
     EXPECT_EQ(meta.expert_tensor_count, 1U);
     EXPECT_EQ(meta.expert_tensor_bytes, 294912U);
-    EXPECT_EQ(meta.total_tensor_bytes, 8388608U + 294912U);
+    EXPECT_EQ(meta.ple_tensor_bytes, 36864U);
+    EXPECT_EQ(meta.trunk_tensor_bytes, 8388608U + 2097152U);
 
     std::cout << "test_gguf_parser PASSED\n";
     return 0;
