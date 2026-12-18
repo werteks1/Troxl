@@ -43,7 +43,14 @@ FetchContent_Declare(
     GIT_SHALLOW TRUE
 )
 
-FetchContent_MakeAvailable(nlohmann_json CLI11 spdlog)
+FetchContent_Declare(
+    httplib
+    GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git
+    GIT_TAG v0.18.3
+    GIT_SHALLOW TRUE
+)
+
+FetchContent_MakeAvailable(nlohmann_json CLI11 spdlog httplib)
 
 set(ENGINE_CORE_SOURCES
     src/hardware/GPUDiscovery.cpp
@@ -54,6 +61,8 @@ set(ENGINE_CORE_SOURCES
     src/scheduler/PlacementPlanner.cpp
     src/optimizer/AutoTuner.cpp
     src/runner/BenchRunner.cpp
+    src/monitor/SystemMonitor.cpp
+    src/api/MonitorServer.cpp
 )
 
 add_library(engine_core STATIC ${ENGINE_CORE_SOURCES})
@@ -61,6 +70,7 @@ target_include_directories(engine_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(engine_core PUBLIC
     nlohmann_json::nlohmann_json
     spdlog::spdlog
+    httplib::httplib
 )
 
 if(ENGINE_HAS_CUDA)
@@ -88,4 +98,8 @@ if(ENGINE_BUILD_TESTS)
     add_executable(test_planner tests/test_planner.cpp)
     target_link_libraries(test_planner PRIVATE engine_core)
     add_test(NAME planner_test COMMAND test_planner)
+
+    add_executable(test_monitor tests/test_monitor.cpp)
+    target_link_libraries(test_monitor PRIVATE engine_core)
+    add_test(NAME monitor_test COMMAND test_monitor)
 endif()

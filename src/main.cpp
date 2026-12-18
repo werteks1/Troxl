@@ -1,3 +1,4 @@
+#include "engine/api/MonitorServer.hpp"
 #include "engine/hardware/CPUDiscovery.hpp"
 #include "engine/hardware/GPUDiscovery.hpp"
 #include "engine/memory/MemoryManager.hpp"
@@ -300,7 +301,7 @@ int cmd_run(const std::string& model_path,
 } // namespace
 
 int main(int argc, char** argv) {
-    CLI::App app{"Troxl inference-engine CLI (v0.4)"};
+    CLI::App app{"Troxl inference-engine CLI (v0.5)"};
     app.require_subcommand(1);
 
     auto* detect_sub = app.add_subcommand("detect", "Detect GPUs (CUDA/NVML), CPU topology, and RAM");
@@ -355,6 +356,14 @@ int main(int argc, char** argv) {
     run_sub->add_option("--port", run_port, "Server port (default: 8081)");
     run_sub->add_flag("--dry-run", run_dry, "Print command without launching llama-server");
 
+    engine::api::ServeOptions serve_opts;
+    auto* serve_sub = app.add_subcommand("serve", "Start lightweight web monitor (SSE + NVML + /proc) and server control");
+    serve_sub->add_option("--host", serve_opts.host, "Bind address (default: 0.0.0.0)");
+    serve_sub->add_option("--port", serve_opts.port, "Monitor HTTP port (default: 8090)");
+    serve_sub->add_option("--llama-port", serve_opts.llama_port, "Managed llama-server port (default: 8081)");
+    serve_sub->add_option("--server-bin", serve_opts.server_bin, "Path to llama-server binary");
+    serve_sub->add_option("--profiles-dir", serve_opts.profiles_dir, "Profiles directory (default: configs/profiles)");
+
     CLI11_PARSE(app, argc, argv);
 
     if (*detect_sub) return cmd_detect();
@@ -363,5 +372,9 @@ int main(int argc, char** argv) {
     if (*plan_sub) return cmd_plan(plan_model, plan_ctx, plan_goal, plan_json);
     if (*tune_sub) return cmd_tune(tune_model, tune_opts);
     if (*run_sub) return cmd_run(run_model, run_ctx, run_goal, run_server_bin, run_profiles_dir, run_port, run_dry);
+    if (*serve_sub) {
+        engine::api::MonitorServer server(serve_opts);
+        return server.run();
+    }
     return 0;
 }
