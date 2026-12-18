@@ -50,6 +50,8 @@ struct SystemSnapshot {
     std::vector<CoreLoad> cores;
     std::uint64_t ram_used_mib = 0;
     std::uint64_t ram_available_mib = 0;
+    std::uint64_t ram_free_mib = 0;
+    std::uint64_t ram_cached_mib = 0;
     std::uint64_t ram_total_mib = 0;
     std::uint64_t swap_used_mib = 0;
     std::uint64_t swap_total_mib = 0;

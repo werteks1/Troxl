@@ -60,6 +60,10 @@ void read_proc_meminfo(SystemSnapshot& snap) {
     }
     std::uint64_t mem_total_kb = 0;
     std::uint64_t mem_avail_kb = 0;
+    std::uint64_t mem_free_kb = 0;
+    std::uint64_t buffers_kb = 0;
+    std::uint64_t cached_kb = 0;
+    std::uint64_t sreclaimable_kb = 0;
     std::uint64_t swap_total_kb = 0;
     std::uint64_t swap_free_kb = 0;
     std::string line;
@@ -72,11 +76,17 @@ void read_proc_meminfo(SystemSnapshot& snap) {
         }
         if (key == "MemTotal:") mem_total_kb = val;
         else if (key == "MemAvailable:") mem_avail_kb = val;
+        else if (key == "MemFree:") mem_free_kb = val;
+        else if (key == "Buffers:") buffers_kb = val;
+        else if (key == "Cached:") cached_kb = val;
+        else if (key == "SReclaimable:") sreclaimable_kb = val;
         else if (key == "SwapTotal:") swap_total_kb = val;
         else if (key == "SwapFree:") swap_free_kb = val;
     }
     snap.ram_total_mib = mem_total_kb / 1024ULL;
     snap.ram_available_mib = mem_avail_kb / 1024ULL;
+    snap.ram_free_mib = mem_free_kb / 1024ULL;
+    snap.ram_cached_mib = (buffers_kb + cached_kb + sreclaimable_kb) / 1024ULL;
     snap.ram_used_mib = (mem_total_kb > mem_avail_kb) ? ((mem_total_kb - mem_avail_kb) / 1024ULL) : 0;
     snap.swap_total_mib = swap_total_kb / 1024ULL;
     snap.swap_used_mib = (swap_total_kb > swap_free_kb) ? ((swap_total_kb - swap_free_kb) / 1024ULL) : 0;
@@ -127,6 +137,8 @@ nlohmann::json SystemSnapshot::to_json() const {
         {"memory", {
             {"ram_used_mib", ram_used_mib},
             {"ram_available_mib", ram_available_mib},
+            {"ram_free_mib", ram_free_mib},
+            {"ram_cached_mib", ram_cached_mib},
             {"ram_total_mib", ram_total_mib},
             {"swap_used_mib", swap_used_mib},
             {"swap_total_mib", swap_total_mib},
