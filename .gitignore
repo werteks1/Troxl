@@ -1,0 +1,9 @@
+external/llama.cpp/
+build/
+results/
+.cache/
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
