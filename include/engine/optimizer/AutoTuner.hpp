@@ -38,6 +38,8 @@ struct TuneOptions {
     std::string goal = "performance";
     std::string server_bin = "external/llama.cpp/build/bin/llama-server";
     std::string bench_script = "scripts/bench_server_e2e.py";
+    std::string prompt_file;
+    std::uint64_t min_prompt_tokens = 0;
     std::string profiles_dir = "configs/profiles";
     std::string results_dir = "results";
     int port = 8081;

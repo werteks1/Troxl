@@ -1,6 +1,7 @@
 #include "engine/api/MonitorServer.hpp"
 #include "engine/hardware/CPUDiscovery.hpp"
 #include "engine/hardware/GPUDiscovery.hpp"
+#include "engine/hardware/HardwareProfiler.hpp"
 #include "engine/memory/MemoryManager.hpp"
 #include "engine/model/ModelInspector.hpp"
 #include "engine/optimizer/AutoTuner.hpp"
@@ -51,7 +52,7 @@ std::string join_args(const std::vector<std::string>& args) {
     return oss.str();
 }
 
-int cmd_detect() {
+int cmd_detect(bool measure_pcie) {
     const auto cpu = engine::hardware::CPUDiscovery::discover();
     std::cout << "=== CPU & RAM ===\n";
     if (!cpu.available) {
@@ -79,6 +80,7 @@ int cmd_detect() {
     if (gpus.empty()) {
         std::cout << "No CUDA GPUs detected.\n";
     } else {
+        engine::hardware::HardwareProfiler profiler;
         for (const auto& g : gpus) {
             std::cout << "[GPU " << g.index << "] " << g.name << "\n"
                       << "  UUID:         " << g.uuid << "\n"
@@ -87,6 +89,21 @@ int cmd_detect() {
                       << "  Compute Cap:  SM " << g.sm_major << "." << g.sm_minor
                       << " (Tensor Cores: " << (g.has_tensor_cores ? "yes" : "no") << ")\n"
                       << "  PCIe Link:    Gen" << g.pcie_gen << " x" << g.pcie_width << "\n";
+            if (measure_pcie) {
+                const auto tm = profiler.measure_transfers(g.index);
+                if (tm.measured) {
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "  PCIe Bench:   H2D=" << tm.h2d_gbps << " GB/s, "
+                              << "D2H=" << tm.d2h_gbps << " GB/s";
+                    if (tm.p2p_gbps > 0.0) {
+                        std::cout << ", P2P=" << tm.p2p_gbps << " GB/s";
+                    }
+                    std::cout << "\n"
+                              << std::fixed << std::setprecision(1)
+                              << "  Act Latency:  b=1 " << tm.activation_latency_us << " us, "
+                              << "b=512 " << tm.activation_batch512_us << " us\n";
+                }
+            }
         }
     }
     return 0;
@@ -231,9 +248,12 @@ int cmd_tune(const std::string& model_path, const engine::optimizer::TuneOptions
         if (opts.dry_run) {
             std::cout << "Dry-run:     yes (no benchmarks executed)\n";
         } else if (best.metrics.ok) {
-            std::cout << "Warm Decode: " << std::fixed << std::setprecision(2)
+            std::cout << (opts.prompt_file.empty() ? "Warm Decode: " : "Input Decode: ")
+                      << std::fixed << std::setprecision(2)
                       << best.metrics.warm_decode_tok_s << " tok/s\n";
-            std::cout << "Cold Decode: " << best.metrics.cold_decode_tok_s << " tok/s\n";
+            if (opts.prompt_file.empty()) {
+                std::cout << "Cold Decode: " << best.metrics.cold_decode_tok_s << " tok/s\n";
+            }
             std::cout << "Prompt:      " << best.metrics.prompt_tok_s << " tok/s\n";
             std::cout << "VRAM Used:   " << best.metrics.vram_used_mib << " MiB\n";
         } else {
@@ -304,7 +324,9 @@ int main(int argc, char** argv) {
     CLI::App app{"Troxl inference-engine CLI (v0.5)"};
     app.require_subcommand(1);
 
+    bool detect_pcie = false;
     auto* detect_sub = app.add_subcommand("detect", "Detect GPUs (CUDA/NVML), CPU topology, and RAM");
+    detect_sub->add_flag("--pcie", detect_pcie, "Measure PCIe H2D/D2H/P2P bandwidth and activation latency (CUDA Events)");
 
     std::string inspect_model;
     bool list_tensors = false;
@@ -338,6 +360,10 @@ int main(int argc, char** argv) {
     tune_sub->add_option("--profile", tune_opts.goal, "Goal: performance, long-context, balanced");
     tune_sub->add_option("--server-bin", tune_opts.server_bin, "Path to llama-server binary");
     tune_sub->add_option("--port", tune_opts.port, "Benchmark port (default: 8081)");
+    auto* tune_prompt = tune_sub->add_option("--prompt-file", tune_opts.prompt_file, "Benchmark using this UTF-8 prompt file")
+                            ->check(CLI::ExistingFile);
+    tune_sub->add_option("--min-prompt-tokens", tune_opts.min_prompt_tokens, "Reject runs with fewer measured input tokens")
+        ->needs(tune_prompt);
     tune_sub->add_option("--max-candidates", tune_opts.max_candidates, "Max candidates to benchmark (default: 2)");
     tune_sub->add_flag("--dry-run", tune_opts.dry_run, "Print best candidate without running benchmarks");
 
@@ -366,7 +392,7 @@ int main(int argc, char** argv) {
 
     CLI11_PARSE(app, argc, argv);
 
-    if (*detect_sub) return cmd_detect();
+    if (*detect_sub) return cmd_detect(detect_pcie);
     if (*inspect_sub) return cmd_inspect(inspect_model, list_tensors);
     if (*bench_sub) return cmd_bench(bench_model, llama_bench_path, bench_args);
     if (*plan_sub) return cmd_plan(plan_model, plan_ctx, plan_goal, plan_json);

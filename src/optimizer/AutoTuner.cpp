@@ -64,8 +64,12 @@ TuneMetrics run_e2e_candidate(const std::string& model_path,
         << " --model " << shell_quote(model_path)
         << " --server-bin " << shell_quote(opts.server_bin)
         << " --port " << opts.port
-        << " --results-dir " << shell_quote(opts.results_dir)
-        << " --";
+        << " --results-dir " << shell_quote(opts.results_dir);
+    if (!opts.prompt_file.empty()) {
+        cmd << " --prompt-file " << shell_quote(opts.prompt_file)
+            << " --min-prompt-tokens " << opts.min_prompt_tokens;
+    }
+    cmd << " --";
     for (const auto& a : cfg.to_llama_server_args()) {
         cmd << " " << shell_quote(a);
     }
@@ -74,9 +78,13 @@ TuneMetrics run_e2e_candidate(const std::string& model_path,
     const int rc = std::system(cmd.str().c_str());
 
     const auto json_path = std::filesystem::path(opts.results_dir) / ("e2e_" + tag + ".json");
+    if (rc != 0) {
+        m.error = "E2E benchmark failed (process status " + std::to_string(rc) + "); see " + json_path.string();
+        return m;
+    }
     std::ifstream in(json_path);
     if (!in.is_open()) {
-        m.error = "Missing E2E result JSON (exit code " + std::to_string(rc) + ")";
+        m.error = "Missing E2E result JSON: " + json_path.string();
         return m;
     }
 
@@ -99,6 +107,9 @@ TuneMetrics run_e2e_candidate(const std::string& model_path,
                     m.prompt_tok_s = pp;
                 } else if (rname.find("run2") != std::string::npos) {
                     m.warm_decode_tok_s = tg;
+                } else if (rname == "long_prompt") {
+                    m.warm_decode_tok_s = tg;
+                    m.prompt_tok_s = pp;
                 }
             }
             if (m.warm_decode_tok_s == 0.0) {

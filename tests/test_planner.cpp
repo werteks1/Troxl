@@ -103,20 +103,33 @@ int main() {
     const auto args = best_16k.to_llama_server_args();
     EXPECT_TRUE(has_arg(args, "-cmoe"));
     EXPECT_TRUE(has_arg(args, "--moe-cache-fit"));
+    EXPECT_TRUE(has_arg(args, "--fit-target"));
+    EXPECT_TRUE(has_arg(args, "512"));
     EXPECT_TRUE(has_arg(args, "--moe-cache-cpu-share"));
     EXPECT_TRUE(has_arg(args, "draft-mtp"));
     EXPECT_TRUE(has_arg(args, "1-5"));
 
-    // 4. Plan at 256K long-context -> should include q8_0/q4_0 option
+    // At 256K, compare mixed and fully quantized KV before the q8 baseline.
     const auto cands_256k =
         engine::scheduler::PlacementPlanner::generate_candidates(meta, {gpu}, cpu, 262144, "long-context");
     EXPECT_TRUE(!cands_256k.empty());
+    EXPECT_TRUE(cands_256k.size() >= 3);
     EXPECT_EQ(cands_256k.front().cache_type_v, "q4_0");
+    EXPECT_EQ(cands_256k[0].cache_type_k, "q8_0");
+    EXPECT_EQ(cands_256k[1].cache_type_k, "q4_0");
+    EXPECT_EQ(cands_256k[1].cache_type_v, "q4_0");
+    EXPECT_EQ(cands_256k[1].spec_type, "draft-mtp");
+    EXPECT_TRUE(cands_256k[1].estimated_memory.max_moe_cache_bytes >
+                cands_256k[0].estimated_memory.max_moe_cache_bytes);
+    EXPECT_EQ(cands_256k[2].cache_type_k, "q8_0");
+    EXPECT_EQ(cands_256k[2].cache_type_v, "q8_0");
 
     // 5. JSON round-trip & profile persistence
     const auto j = best_16k.to_json();
     const auto restored = engine::scheduler::PlacementConfig::from_json(j);
     EXPECT_EQ(restored.name, best_16k.name);
+    EXPECT_EQ(restored.fit_target_mib, 512);
+    EXPECT_EQ(restored.batch_size, 4096U);
     EXPECT_EQ(restored.cpu_range, best_16k.cpu_range);
     EXPECT_EQ(restored.spec_type, best_16k.spec_type);
 

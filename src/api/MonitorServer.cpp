@@ -923,6 +923,10 @@ int MonitorServer::run() {
 
         std::filesystem::create_directories(opts_.results_dir);
         const std::string log_path = (std::filesystem::path(opts_.results_dir) / "serve_llama.log").string();
+        const std::string expert_prof_name =
+            (saved->model_arch.empty() ? std::string("default") : saved->model_arch) + "_experts.bin";
+        const std::string expert_prof_path =
+            (std::filesystem::path(opts_.profiles_dir) / expert_prof_name).string();
 
         std::vector<std::string> argv_str;
         argv_str.push_back(opts_.server_bin);
@@ -950,6 +954,7 @@ int MonitorServer::run() {
             return;
         }
         if (pid == 0) {
+            setenv("LLAMA_MOE_CACHE_PROFILE", expert_prof_path.c_str(), 1);
             const int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (fd >= 0) {
                 dup2(fd, STDOUT_FILENO);

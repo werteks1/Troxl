@@ -21,11 +21,12 @@ struct PlacementConfig {
     int n_cpu_moe = 0;
     bool cpu_moe_all = false;           // -cmoe
     int moe_cache_mib = 0;              // -1 = --moe-cache-fit, 0 = off, >0 = explicit MiB
+    int fit_target_mib = 512;           // --fit-target MiB margin for --moe-cache-fit
     double moe_cache_cpu_share = 0.0;
     std::string load_mode = "auto";     // "dio" or "auto"
     std::uint64_t context_size = 16384;
     std::uint32_t ubatch_size = 512;
-    std::uint32_t batch_size = 2048;
+    std::uint32_t batch_size = 4096;
     int parallel = 1;
     std::string cache_type_k = "q8_0";
     std::string cache_type_v = "q8_0";
