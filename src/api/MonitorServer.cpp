@@ -180,7 +180,9 @@ nlohmann::json run_code_check(const std::string& lang_raw, const std::string& co
 
 } // namespace
 
-MonitorServer::MonitorServer(ServeOptions opts) : opts_(std::move(opts)) {}
+MonitorServer::MonitorServer(ServeOptions opts) : opts_(std::move(opts)) {
+    load_api_defaults();
+}
 
 MonitorServer::~MonitorServer() {
     shutting_down_.store(true);
@@ -316,11 +318,80 @@ std::string MonitorServer::read_log_tail(std::size_t max_lines) const {
     return out;
 }
 
+void MonitorServer::load_api_defaults() {
+    std::lock_guard<std::mutex> lock(defaults_mu_);
+    const auto path = std::filesystem::path(opts_.profiles_dir) / "chat_defaults.json";
+    std::ifstream in(path);
+    if (!in.is_open()) {
+        return;
+    }
+    try {
+        auto j = nlohmann::json::parse(in);
+        apply_defaults_to_api_ = j.value("apply_to_api_clients", false);
+        if (j.contains("defaults") && j["defaults"].is_object()) {
+            api_defaults_ = j["defaults"];
+        }
+    } catch (...) {
+    }
+}
+
+void MonitorServer::save_api_defaults_locked() const {
+    std::error_code ec;
+    std::filesystem::create_directories(opts_.profiles_dir, ec);
+    const auto path = std::filesystem::path(opts_.profiles_dir) / "chat_defaults.json";
+    std::ofstream out(path);
+    if (!out.is_open()) {
+        return;
+    }
+    nlohmann::json j = {
+        {"apply_to_api_clients", apply_defaults_to_api_},
+        {"defaults", api_defaults_},
+    };
+    out << j.dump(2);
+}
+
+std::string MonitorServer::merge_api_defaults(const std::string& raw_body) {
+    std::lock_guard<std::mutex> lock(defaults_mu_);
+    if (!apply_defaults_to_api_ || !api_defaults_.is_object() || api_defaults_.empty()) {
+        return raw_body;
+    }
+    try {
+        auto req = nlohmann::json::parse(raw_body);
+        if (!req.is_object()) {
+            return raw_body;
+        }
+        static const char* kMergeKeys[] = {
+            "temperature", "top_p", "top_k", "max_tokens", "seed",
+            "reasoning_effort", "reasoning_budget_tokens"
+        };
+        for (const char* k : kMergeKeys) {
+            if (!req.contains(k) && api_defaults_.contains(k) && !api_defaults_[k].is_null()) {
+                req[k] = api_defaults_[k];
+            }
+        }
+        if (api_defaults_.contains("chat_template_kwargs") && api_defaults_["chat_template_kwargs"].is_object()) {
+            if (!req.contains("chat_template_kwargs") || !req["chat_template_kwargs"].is_object()) {
+                req["chat_template_kwargs"] = api_defaults_["chat_template_kwargs"];
+            } else {
+                for (auto& [k, v] : api_defaults_["chat_template_kwargs"].items()) {
+                    if (!req["chat_template_kwargs"].contains(k)) {
+                        req["chat_template_kwargs"][k] = v;
+                    }
+                }
+            }
+        }
+        return req.dump();
+    } catch (...) {
+        return raw_body;
+    }
+}
+
 int MonitorServer::run() {
     httplib::Server svr;
 
     svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
-        res.set_content(kDashboardHtml, "text/html; charset=utf-8");
+        static const std::string kHtml = build_dashboard_html();
+        res.set_content(kHtml, "text/html; charset=utf-8");
     });
 
     svr.Get("/api/metrics", [this](const httplib::Request&, httplib::Response& res) {
@@ -362,6 +433,93 @@ int MonitorServer::run() {
         } catch (...) {
             res.status = 400;
             res.set_content(R"({"ok":false,"output":"Invalid JSON body"})", "application/json");
+        }
+    });
+
+    svr.Get("/api/chat/defaults", [this](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(defaults_mu_);
+        res.set_content(nlohmann::json{
+            {"apply_to_api_clients", apply_defaults_to_api_},
+            {"defaults", api_defaults_},
+        }.dump(), "application/json");
+    });
+
+    svr.Post("/api/chat/defaults", [this](const httplib::Request& req, httplib::Response& res) {
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            std::lock_guard<std::mutex> lock(defaults_mu_);
+            if (body.contains("apply_to_api_clients") && body["apply_to_api_clients"].is_boolean()) {
+                apply_defaults_to_api_ = body["apply_to_api_clients"].get<bool>();
+            }
+            if (body.contains("defaults") && body["defaults"].is_object()) {
+                api_defaults_ = body["defaults"];
+            }
+            save_api_defaults_locked();
+            res.set_content(nlohmann::json{
+                {"ok", true},
+                {"apply_to_api_clients", apply_defaults_to_api_},
+                {"defaults", api_defaults_},
+            }.dump(), "application/json");
+        } catch (...) {
+            res.status = 400;
+            res.set_content(R"({"ok":false,"error":"Invalid JSON"})", "application/json");
+        }
+    });
+
+    svr.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) {
+        httplib::Client cli("127.0.0.1", opts_.llama_port);
+        cli.set_connection_timeout(2, 0);
+        cli.set_read_timeout(5, 0);
+        if (auto r = cli.Get("/v1/models")) {
+            res.status = r->status;
+            res.set_content(r->body, "application/json");
+        } else {
+            res.status = 503;
+            res.set_content(R"({"error":"llama-server unavailable"})", "application/json");
+        }
+    });
+
+    svr.Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
+        const std::string merged_body = merge_api_defaults(req.body);
+        const int llama_port = opts_.llama_port;
+        bool is_stream = false;
+        try {
+            const auto parsed = nlohmann::json::parse(merged_body);
+            is_stream = parsed.value("stream", false);
+        } catch (...) {
+        }
+
+        if (is_stream) {
+            res.set_header("Cache-Control", "no-cache");
+            res.set_chunked_content_provider(
+                "text/event-stream",
+                [merged_body, llama_port](std::size_t /*offset*/, httplib::DataSink& sink) {
+                    httplib::Client cli("127.0.0.1", llama_port);
+                    cli.set_connection_timeout(5, 0);
+                    cli.set_read_timeout(1800, 0);
+                    httplib::Request up_req;
+                    up_req.method = "POST";
+                    up_req.path = "/v1/chat/completions";
+                    up_req.body = merged_body;
+                    up_req.set_header("Content-Type", "application/json");
+                    up_req.content_receiver = [&sink](const char* data, std::size_t len, std::uint64_t, std::uint64_t) {
+                        return sink.is_writable() && sink.write(data, len);
+                    };
+                    cli.send(up_req);
+                    sink.done();
+                    return false;
+                });
+        } else {
+            httplib::Client cli("127.0.0.1", llama_port);
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(1800, 0);
+            if (auto r = cli.Post("/v1/chat/completions", merged_body, "application/json")) {
+                res.status = r->status;
+                res.set_content(r->body, "application/json");
+            } else {
+                res.status = 503;
+                res.set_content(R"({"error":"llama-server unavailable"})", "application/json");
+            }
         }
     });
 

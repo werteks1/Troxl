@@ -35,10 +35,17 @@ private:
     std::string active_log_path_;
     std::atomic<bool> shutting_down_{false};
 
+    std::mutex defaults_mu_;
+    nlohmann::json api_defaults_ = nlohmann::json::object();
+    bool apply_defaults_to_api_ = false;
+
     bool is_managed_running_locked();
     nlohmann::json managed_status_json();
     nlohmann::json list_profiles_json() const;
     std::string read_log_tail(std::size_t max_lines = 40) const;
+    void load_api_defaults();
+    void save_api_defaults_locked() const;
+    std::string merge_api_defaults(const std::string& raw_body);
 };
 
 } // namespace engine::api
