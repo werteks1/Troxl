@@ -125,6 +125,21 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
   .mini-ico:hover { background: #1a1f2b; color: var(--text); }
   .mini-ico.del:hover { color: #fca5a5; }
 
+  /* Left-Edge Thin Vertical Toggle Rail */
+  .sidebar-edge-toggle {
+    position: absolute; left: 0; top: 50%; transform: translateY(-50%); z-index: 25;
+    width: 16px; height: 56px;
+    background: var(--card); border: 1px solid var(--border-hi); border-left: none;
+    border-radius: 0 8px 8px 0; color: var(--text-dim); cursor: pointer;
+    display: flex; align-items: center; justify-content: center; padding: 0;
+    transition: width .15s, background .15s, color .15s, border-color .15s;
+  }
+  .sidebar-edge-toggle:hover {
+    width: 20px; background: var(--card-2); color: var(--accent-hi); border-color: rgba(34,197,94,.45);
+  }
+  .sidebar-edge-toggle svg { width: 12px; height: 12px; stroke: currentColor; fill: none; stroke-width: 2.2; transition: transform .15s; }
+  .sidebar-edge-toggle.open svg { transform: rotate(180deg); }
+
   /* Center Chat Area */
   .chat-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
   .chat-scroll { flex: 1; overflow-y: auto; padding: 26px 20px 22px; scroll-behavior: auto; }
@@ -475,6 +490,10 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
 
     <!-- Center Chat Area -->
     <div class="chat-wrap">
+      <button id="sidebar_edge_btn" class="sidebar-edge-toggle" onclick="updateSetting('showChatsList', !appState.settings.showChatsList)" title="Показать / скрыть историю чатов">
+        <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
+
       <div id="undo_banner" class="undo-banner">
         <span>Диалог возвращён к более раннему сообщению.</span>
         <button class="btn" style="padding:3px 9px;font-size:11.5px;" onclick="undoRewind()">Отменить возврат</button>
@@ -503,9 +522,6 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
 
           <div class="composer-bar">
             <div class="composer-left">
-              <button id="sidebar_toggle_btn" class="icon-btn" onclick="updateSetting('showChatsList', !appState.settings.showChatsList)" title="Показать / скрыть историю чатов">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
-              </button>
               <button class="icon-btn" onclick="document.getElementById('file_input').click()" title="Прикрепить файлы (.txt, .md, .json, .csv, .py, .cpp, .js и др.)">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
               </button>
@@ -988,8 +1004,8 @@ function syncSettingsUI() {
   document.getElementById("s_api_defaults").checked = !!s.applyToApiClients;
 
   document.getElementById("chat_sidebar").classList.toggle("hidden", !s.showChatsList);
-  const stBtn = document.getElementById("sidebar_toggle_btn");
-  if (stBtn) stBtn.classList.toggle("active", !!s.showChatsList);
+  const edgeBtn = document.getElementById("sidebar_edge_btn");
+  if (edgeBtn) edgeBtn.classList.toggle("open", !!s.showChatsList);
 }
 
 function buildApiDefaultsPayload() {
