@@ -1,4 +1,5 @@
 #include "engine/api/MonitorServer.hpp"
+#include "engine/api/DashboardHtml.hpp"
 #include "engine/optimizer/AutoTuner.hpp"
 
 #include <httplib.h>
@@ -6,11 +7,15 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <regex>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -24,645 +29,154 @@ namespace engine::api {
 
 namespace {
 
-constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f4f4f5'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='18' fill='%2309090b'%3ET%3C/text%3E%3C/svg%3E">
-<title>Troxl</title>
-<style>
-:root{
-  --bg:#09090b;
-  --surface:#101013;
-  --surface-2:#17171b;
-  --surface-3:#202026;
-  --border:rgba(255,255,255,0.08);
-  --border-strong:rgba(255,255,255,0.15);
-  --fg:#f4f4f5;
-  --fg-2:#a1a1aa;
-  --fg-3:#71717a;
-  --ok:#22c55e;
-  --warn:#eab308;
-  --bad:#ef4444;
-  --cache:#60a5fa;
-  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
-  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;
-}
-*{box-sizing:border-box}
-html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:13.5px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
-button,input,textarea,select{font:inherit;color:inherit}
-.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
-
-/* App Shell */
-.shell{display:flex;flex-direction:column;height:100dvh;overflow:hidden}
-.topbar{height:52px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 16px;background:var(--surface);border-bottom:1px solid var(--border)}
-.brand{display:flex;align-items:center;gap:10px}
-.mark{width:24px;height:24px;border-radius:6px;background:var(--fg);color:var(--bg);display:grid;place-items:center;font-weight:700;font-size:13px;letter-spacing:-.5px}
-.brand-name{font-weight:600;font-size:14px;letter-spacing:-.2px}
-.status-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;color:var(--fg-2);background:var(--surface-2);border:1px solid var(--border)}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--fg-3)}
-.dot.ok{background:var(--ok)}
-.dot.warn{background:var(--warn);animation:pulse 1.4s ease-in-out infinite}
-.dot.bad{background:var(--bad)}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
-
-.topbar-controls{display:flex;align-items:center;gap:8px}
-.seg-group{display:inline-flex;padding:2px;background:var(--bg);border:1px solid var(--border);border-radius:8px;gap:2px}
-.seg-btn{border:none;background:transparent;color:var(--fg-2);padding:4px 10px;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;transition:background .12s,color .12s;white-space:nowrap}
-.seg-btn:hover{color:var(--fg)}
-.seg-btn.active{background:var(--surface-3);color:var(--fg)}
-.seg-btn small{color:var(--fg-3);font-weight:400;margin-left:4px}
-.seg-btn.active small{color:var(--fg-2)}
-
-.btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px;border-radius:7px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--fg);font-size:12.5px;font-weight:500;cursor:pointer;transition:background .12s,border-color .12s;white-space:nowrap}
-.btn:hover:not(:disabled){background:var(--surface-3)}
-.btn:disabled{opacity:.38;cursor:not-allowed}
-.btn.primary{background:var(--fg);color:var(--bg);border-color:var(--fg)}
-.btn.primary:hover:not(:disabled){background:#e4e4e7}
-.btn.danger{background:rgba(239,68,68,.12);color:#fca5a5;border-color:rgba(239,68,68,.3)}
-.btn.danger:hover:not(:disabled){background:rgba(239,68,68,.2)}
-.btn.icon{padding:0 8px;color:var(--fg-2);border-color:var(--border);background:transparent}
-.btn.icon:hover:not(:disabled){color:var(--fg);background:var(--surface-2)}
-.btn.icon.active{color:var(--fg);background:var(--surface-3);border-color:var(--border-strong)}
-
-/* Workspace Split Pane */
-.workspace{display:grid;grid-template-columns:348px 1fr;flex:1;min-height:0}
-@media(max-width:960px){
-  .shell{height:auto;min-height:100dvh;overflow:auto}
-  .workspace{grid-template-columns:1fr}
-  .sidebar{border-right:none;border-bottom:1px solid var(--border);max-height:none}
-  .chat-pane{min-height:72dvh}
-}
-
-/* Sidebar: Telemetry */
-.sidebar{background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;display:flex;flex-direction:column}
-.sec{padding:14px 16px;border-bottom:1px solid var(--border)}
-.sec-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
-.sec-title{font-size:12px;font-weight:600;color:var(--fg-2);display:flex;align-items:center;gap:6px}
-.sec-meta{font-size:11.5px;color:var(--fg-3)}
-
-.big-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
-.big-val{font-size:20px;font-weight:600;letter-spacing:-.4px}
-.big-unit{font-size:12px;color:var(--fg-3);font-weight:400}
-
-.meter{height:5px;background:var(--surface-3);border-radius:999px;overflow:hidden;display:flex;margin:8px 0 10px}
-.meter-fill{height:100%;transition:width .25s ease}
-.meter-fill.ok{background:var(--fg)}
-.meter-fill.warn{background:var(--warn)}
-.meter-fill.bad{background:var(--bad)}
-.meter-fill.cache{background:var(--cache);opacity:.55}
-
-.stat-list{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;font-size:12px}
-.stat-item{display:flex;justify-content:space-between;align-items:baseline;padding:2px 0}
-.stat-k{color:var(--fg-3)}
-.stat-v{color:var(--fg);font-weight:500}
-
-/* Compact CPU Core Bars */
-.cpu-bars{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-top:8px}
-.cpu-col{display:flex;flex-direction:column;align-items:center;gap:4px}
-.cpu-track{width:100%;height:34px;background:var(--surface-2);border:1px solid var(--border);border-radius:5px;display:flex;align-items:flex-end;overflow:hidden;padding:2px}
-.cpu-bar{width:100%;border-radius:3px;background:var(--fg);transition:height .25s ease;min-height:2px}
-.cpu-bar.warn{background:var(--warn)}
-.cpu-bar.bad{background:var(--bad)}
-.cpu-bar.smt{background:var(--fg-3);opacity:.65}
-.cpu-lbl{font-size:10.5px;color:var(--fg-3)}
-.cpu-sub-head{font-size:11px;color:var(--fg-3);margin-top:10px;display:flex;justify-content:space-between}
-
-/* Logs Disclosure */
-.log-toggle{width:100%;background:none;border:none;padding:0;display:flex;align-items:center;justify-content:space-between;cursor:pointer;color:var(--fg-2);font-size:12px;font-weight:600}
-.log-pre{margin:10px 0 0;padding:10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;max-height:180px;overflow:auto;font:11px/1.45 var(--mono);color:var(--fg-2);white-space:pre-wrap;display:none}
-.log-pre.open{display:block}
-
-/* Chat Pane */
-.chat-pane{display:flex;flex-direction:column;min-height:0;background:var(--bg);position:relative}
-.chat-head{height:44px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;padding:0 20px;border-bottom:1px solid var(--border);background:var(--bg)}
-.chat-head-left{display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--fg-2)}
-.chat-head-right{display:flex;align-items:center;gap:6px}
-
-.chat-scroll{flex:1;overflow-y:auto;padding:24px 20px 16px}
-.chat-col{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
-
-/* Empty State */
-.empty-state{margin:auto;padding:48px 16px;text-align:center;max-width:460px}
-.empty-title{font-size:17px;font-weight:600;letter-spacing:-.3px;margin:0 0 6px;text-wrap:balance}
-.empty-desc{font-size:13px;color:var(--fg-2);margin:0 0 18px;text-wrap:balance}
-.prompt-chips{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
-.chip{background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:6px 12px;font-size:12px;color:var(--fg-2);cursor:pointer;transition:border-color .12s,color .12s}
-.chip:hover{border-color:var(--border-strong);color:var(--fg)}
-
-/* Messages */
-.msg-row{display:flex;flex-direction:column;gap:4px}
-.msg-row.user{align-items:flex-end}
-.msg-bubble{max-width:82%;padding:10px 14px;border-radius:14px;border-bottom-right-radius:4px;background:var(--surface-3);color:var(--fg);white-space:pre-wrap;word-break:break-word;font-size:13.5px}
-.msg-assistant{width:100%;color:var(--fg);font-size:14px;line-height:1.65;word-break:break-word}
-.msg-assistant p{margin:0 0 10px}
-.msg-assistant p:last-child{margin-bottom:0}
-.msg-assistant code{font-family:var(--mono);font-size:12.5px;background:var(--surface-2);border:1px solid var(--border);padding:1px 5px;border-radius:5px}
-.msg-assistant pre{margin:10px 0;padding:12px 14px;background:var(--surface);border:1px solid var(--border);border-radius:9px;overflow-x:auto}
-.msg-assistant pre code{background:none;border:none;padding:0;font-size:12.5px;line-height:1.5;color:#e4e4e7}
-.think-box{margin:0 0 10px;border-left:2px solid var(--border-strong);padding:2px 0 2px 12px}
-.think-box summary{cursor:pointer;font-size:12px;color:var(--fg-3);user-select:none;list-style:none;display:inline-flex;align-items:center;gap:6px}
-.think-box summary:hover{color:var(--fg-2)}
-.think-text{margin-top:6px;font-size:12.5px;line-height:1.55;color:var(--fg-3);white-space:pre-wrap}
-.msg-foot{font-size:11.5px;color:var(--fg-3);display:flex;gap:12px;flex-wrap:wrap;margin-top:6px}
-
-/* Composer */
-.composer-wrap{flex-shrink:0;padding:12px 20px 18px;background:var(--bg)}
-.composer{max-width:760px;margin:0 auto;background:var(--surface);border:1px solid var(--border-strong);border-radius:14px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;transition:border-color .15s}
-.composer:focus-within{border-color:rgba(255,255,255,.28)}
-.composer textarea{width:100%;background:transparent;border:none;outline:none;resize:none;min-height:24px;max-height:160px;font-size:14px;line-height:1.5;color:var(--fg)}
-.composer textarea::placeholder{color:var(--fg-3)}
-.composer-bar{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.composer-hint{font-size:11.5px;color:var(--fg-3);display:flex;align-items:center;gap:10px}
-</style>
-</head>
-<body>
-<div class="shell">
-  <header class="topbar">
-    <div class="brand">
-      <div class="mark">T</div>
-      <span class="brand-name">Troxl</span>
-      <span class="status-chip"><span id="sse_dot" class="dot"></span><span id="sse_lbl">Live</span></span>
-      <span class="status-chip"><span id="srv_dot" class="dot"></span><span id="srv_lbl">Остановлен</span></span>
-    </div>
-    <div class="topbar-controls">
-      <div id="preset_group" class="seg-group" role="radiogroup" aria-label="Пресет контекста"></div>
-      <button id="btn_start" class="btn primary" onclick="startSrv()">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-        Запустить
-      </button>
-      <button id="btn_stop" class="btn danger" style="display:none" onclick="stopSrv()">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
-        Остановить
-      </button>
-    </div>
-  </header>
-
-  <div class="workspace">
-    <!-- Left Sidebar: Hardware Telemetry -->
-    <aside class="sidebar">
-      <section class="sec">
-        <div class="sec-head">
-          <div class="sec-title">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h4v6H7zM15 9h2M15 13h2"/></svg>
-            GPU
-          </div>
-          <span id="ts" class="sec-meta num"></span>
-        </div>
-        <div id="gpus" class="sec-meta">Подключение к NVML...</div>
-      </section>
-
-      <section class="sec">
-        <div class="sec-head">
-          <div class="sec-title">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10v4M11 10v4M15 10v4M7 6V4M12 6V4M17 6V4M7 20v-2M12 20v-2M17 20v-2"/></svg>
-            Оперативная память
-          </div>
-          <span id="ram_pct" class="sec-meta num"></span>
-        </div>
-        <div id="ram_box" class="sec-meta">Чтение /proc/meminfo...</div>
-      </section>
-
-      <section class="sec">
-        <div class="sec-head">
-          <div class="sec-title">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>
-            <span id="cpu_title">CPU</span>
-          </div>
-          <span id="cpu_total" class="sec-meta num"></span>
-        </div>
-        <div class="cpu-sub-head" style="margin-top:0"><span>Физические ядра</span><span id="phys_avg" class="num"></span></div>
-        <div id="cores_phys" class="cpu-bars"></div>
-        <div id="smt_wrap" style="display:none">
-          <div class="cpu-sub-head"><span>SMT потоки</span><span id="smt_avg" class="num"></span></div>
-          <div id="cores_smt" class="cpu-bars"></div>
-        </div>
-      </section>
-
-      <section class="sec" style="border-bottom:none">
-        <button class="log-toggle" onclick="toggleLogs()">
-          <span style="display:inline-flex;align-items:center;gap:6px">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-            Логи llama-server
-          </span>
-          <span id="log_arrow" class="sec-meta">Показать</span>
-        </button>
-        <pre id="logs" class="log-pre">(лог пуст)</pre>
-      </section>
-    </aside>
-
-    <!-- Right Main Pane: Chat Workbench -->
-    <main class="chat-pane">
-      <div class="chat-head">
-        <div class="chat-head-left">
-          <span id="active_model_lbl">Qwen4-35B-A3B</span>
-        </div>
-        <div class="chat-head-right">
-          <button class="btn icon" onclick="clearChat()" title="Новый диалог">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
-            Очистить
-          </button>
-        </div>
-      </div>
-
-      <div id="chat_scroll" class="chat-scroll">
-        <div id="messages" class="chat-col">
-          <div id="empty_state" class="empty-state">
-            <h1 class="empty-title">Локальный инференс готов к работе</h1>
-            <p id="empty_desc" class="empty-desc">Выбери окно контекста (16K, 128K или 256K) сверху и нажми «Запустить», чтобы загрузить модель на RTX 2060 SUPER.</p>
-            <div class="prompt-chips">
-              <button class="chip" onclick="usePrompt('Объясни коротко, как MoE-кэш в VRAM и CPU-share ускоряют локальную генерацию.')">Как работает MoE-кэш?</button>
-              <button class="chip" onclick="usePrompt('Напиши на C++20 простой lock-free ring buffer для одного производителя и одного потребителя.')">Ring buffer на C++20</button>
-              <button class="chip" onclick="usePrompt('Проверь логику: сколько шагов нужно, чтобы перелить 4 литра ведрами 5 и 3 литра?')">Задача на рассуждение</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="composer-wrap">
-        <div class="composer">
-          <textarea id="chat_input" rows="1" placeholder="Написать сообщение..."></textarea>
-          <div class="composer-bar">
-            <div class="composer-hint">
-              <span>Enter — отправить · Shift+Enter — перенос</span>
-            </div>
-            <div style="display:flex;gap:6px">
-              <button id="btn_abort" class="btn danger" style="display:none" onclick="abortChat()">Остановить</button>
-              <button id="btn_send" class="btn primary" onclick="sendMessage()">
-                Отправить
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </main>
-  </div>
-</div>
-
-<script>
-let profiles = [];
-let selectedKey = '';
-let historyMsgs = [];
-let abortCtrl = null;
-let serverRunning = false;
-let serverHealthy = false;
-let logsOpen = false;
-
-function levelCls(p){ return p > 88 ? 'bad' : p > 70 ? 'warn' : 'ok'; }
-function fmtGiB(mib){ return (mib / 1024).toFixed(2); }
-function fmtCtx(c){ return c >= 1024 ? Math.round(c / 1024) + 'K' : String(c); }
-function escHtml(s){ return s.replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
-
-function renderMarkdown(text){
-  // Минимальный безопасный рендер: блоки кода ```, inline `code`, **bold**
-  const parts = text.split(/(```[\s\S]*?```)/g);
-  return parts.map(part => {
-    if(part.startsWith('```') && part.endsWith('```')){
-      const inner = part.slice(3, -3).replace(/^[a-zA-Z0-9_+-]+\n/, '');
-      return `<pre><code>${escHtml(inner)}</code></pre>`;
-    }
-    let h = escHtml(part);
-    h = h.replace(/`([^`\n]+)`/g, '<code>$1</code>');
-    h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    return h.split(/\n{2,}/).map(p => `<p>${p.replace(/\n/g, '<br>')}</p>`).join('');
-  }).join('');
-}
-
-function renderPresets(){
-  const grp = document.getElementById('preset_group');
-  if(!profiles.length){
-    grp.innerHTML = '<span style="padding:4px 10px;font-size:12px;color:var(--fg-3)">Нет профилей</span>';
-    return;
-  }
-  if(!selectedKey) selectedKey = profiles[0].profile_key;
-  grp.innerHTML = profiles.map(p => {
-    const active = p.profile_key === selectedKey ? 'active' : '';
-    return `<button class="seg-btn ${active}" onclick="selectPreset('${p.profile_key}')" title="${p.profile_key}">
-      ${fmtCtx(p.context_size)}<small class="num">${Math.round(p.warm_decode_tok_s)}t/s</small>
-    </button>`;
-  }).join('');
-}
-
-function selectPreset(key){
-  selectedKey = key;
-  renderPresets();
-}
-
-function renderMetrics(d){
-  document.getElementById('ts').textContent = new Date(d.timestamp_ms).toLocaleTimeString();
-
-  // GPUs
-  const gEl = document.getElementById('gpus');
-  if(!d.gpus || !d.gpus.length){
-    gEl.innerHTML = '<div class="sec-meta">GPU не обнаружены</div>';
-  } else {
-    gEl.innerHTML = d.gpus.map(g => {
-      const vp = g.vram_total_mib ? Math.round(100 * g.vram_used_mib / g.vram_total_mib) : 0;
-      return `<div style="margin-bottom:${d.gpus.length > 1 ? '14px' : '0'}">
-        <div class="big-row">
-          <span style="font-weight:600;font-size:13px">${escHtml(g.name.replace('NVIDIA GeForce ',''))}</span>
-          <span class="sec-meta num">${g.temp_c}°C · ${g.power_w}W</span>
-        </div>
-        <div class="big-row" style="margin-top:4px">
-          <span class="big-val num">${fmtGiB(g.vram_used_mib)} <span class="big-unit">/ ${fmtGiB(g.vram_total_mib)} GiB</span></span>
-          <span class="sec-meta num">${vp}% VRAM</span>
-        </div>
-        <div class="meter"><div class="meter-fill ${levelCls(vp)}" style="width:${vp}%"></div></div>
-        <div class="stat-list">
-          <div class="stat-item"><span class="stat-k">SM / Mem</span><span class="stat-v num">${g.gpu_util_pct}% / ${g.mem_util_pct}%</span></div>
-          <div class="stat-item"><span class="stat-k">PCIe</span><span class="stat-v num">Gen${g.pcie_gen} x${g.pcie_width}</span></div>
-          <div class="stat-item"><span class="stat-k">PCIe Rx</span><span class="stat-v num">${g.pcie_rx_mbs} MB/s</span></div>
-          <div class="stat-item"><span class="stat-k">PCIe Tx</span><span class="stat-v num">${g.pcie_tx_mbs} MB/s</span></div>
-        </div>
-      </div>`;
-    }).join('');
-  }
-
-  // RAM & Swap
-  const m = d.memory || {};
-  const tot = m.ram_total_mib || 1;
-  const usedPct = Math.min(100, Math.round(100 * (m.ram_used_mib || 0) / tot));
-  const cachePct = Math.min(100 - usedPct, Math.round(100 * (m.ram_cached_mib || 0) / tot));
-  document.getElementById('ram_pct').textContent = usedPct + '%';
-  document.getElementById('ram_box').innerHTML = `
-    <div class="big-row">
-      <span class="big-val num">${fmtGiB(m.ram_used_mib || 0)} <span class="big-unit">/ ${fmtGiB(m.ram_total_mib || 0)} GiB</span></span>
-      <span class="sec-meta num">своб. ${fmtGiB(m.ram_available_mib || 0)} GiB</span>
-    </div>
-    <div class="meter" title="Занято + Page Cache">
-      <div class="meter-fill ${levelCls(usedPct)}" style="width:${usedPct}%"></div>
-      <div class="meter-fill cache" style="width:${cachePct}%"></div>
-    </div>
-    <div class="stat-list">
-      <div class="stat-item"><span class="stat-k">Page Cache</span><span class="stat-v num">${fmtGiB(m.ram_cached_mib || 0)} GiB</span></div>
-      <div class="stat-item"><span class="stat-k">Swap</span><span class="stat-v num">${m.swap_used_mib || 0} / ${m.swap_total_mib || 0} MiB</span></div>
-    </div>`;
-
-  // CPU
-  const shortCpu = (d.cpu.model || 'CPU').replace(' 6-Core Processor','').replace('AMD ','');
-  document.getElementById('cpu_title').textContent = shortCpu;
-  document.getElementById('cpu_total').textContent = (d.cpu.total_pct || 0) + '%';
-  const cores = d.cpu.cores || [];
-  const phys = cores.filter(c => c.physical);
-  const smt = cores.filter(c => !c.physical);
-  const avg = arr => arr.length ? (arr.reduce((a,b) => a + b.usage_pct, 0) / arr.length).toFixed(0) + '%' : '';
-  document.getElementById('phys_avg').textContent = avg(phys);
-  document.getElementById('cores_phys').innerHTML = phys.map(c => `
-    <div class="cpu-col" title="cpu${c.id}: ${c.usage_pct}%">
-      <div class="cpu-track"><div class="cpu-bar ${levelCls(c.usage_pct)}" style="height:${Math.max(4, c.usage_pct)}%"></div></div>
-      <span class="cpu-lbl num">c${c.id}</span>
-    </div>`).join('');
-  if(smt.length){
-    document.getElementById('smt_wrap').style.display = 'block';
-    document.getElementById('smt_avg').textContent = avg(smt);
-    document.getElementById('cores_smt').innerHTML = smt.map(c => `
-      <div class="cpu-col" title="cpu${c.id} (SMT): ${c.usage_pct}%">
-        <div class="cpu-track"><div class="cpu-bar smt" style="height:${Math.max(4, c.usage_pct)}%"></div></div>
-        <span class="cpu-lbl num">c${c.id}</span>
-      </div>`).join('');
-  }
-
-  // Server status
-  const s = d.server || {};
-  serverRunning = !!s.running;
-  document.getElementById('btn_start').style.display = serverRunning ? 'none' : 'inline-flex';
-  document.getElementById('btn_stop').style.display = serverRunning ? 'inline-flex' : 'none';
-  if(s.profile_key && serverRunning) selectedKey = s.profile_key;
-  updateServerBadge(s);
-}
-
-function updateServerBadge(s){
-  const dot = document.getElementById('srv_dot');
-  const lbl = document.getElementById('srv_lbl');
-  const emptyDesc = document.getElementById('empty_desc');
-  dot.className = 'dot';
-  if(!serverRunning){
-    serverHealthy = false;
-    lbl.textContent = 'Остановлен';
-    if(emptyDesc) emptyDesc.textContent = 'Выбери окно контекста (16K, 128K или 256K) сверху и нажми «Запустить», чтобы загрузить модель на RTX 2060 SUPER.';
-  } else if(serverHealthy){
-    dot.classList.add('ok');
-    lbl.textContent = `Готов :${s.port || 8081}`;
-    if(emptyDesc) emptyDesc.textContent = 'Модель загружена и готова. Напиши сообщение ниже или выбери быстрый пример.';
-  } else {
-    dot.classList.add('warn');
-    lbl.textContent = 'Загрузка модели...';
-    if(emptyDesc) emptyDesc.textContent = 'Идёт загрузка весов и прогрев MoE-кэша (~25 секунд)...';
-  }
-}
-
-async function pollHealth(){
-  if(!serverRunning){ serverHealthy = false; return; }
-  try{
-    const r = await fetch('/api/server/health');
-    serverHealthy = (r.status === 200);
-  } catch(_){ serverHealthy = false; }
-}
-setInterval(pollHealth, 2000);
-
-async function loadProfiles(){
-  const r = await fetch('/api/profiles');
-  profiles = await r.json();
-  renderPresets();
-}
-
-async function startSrv(){
-  if(!selectedKey) return;
-  serverHealthy = false;
-  await fetch('/api/server/start', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({profile_key:selectedKey})});
-  setTimeout(refreshLogs, 1200);
-}
-async function stopSrv(){
-  await fetch('/api/server/stop', {method:'POST'});
-  serverHealthy = false;
-  setTimeout(refreshLogs, 500);
-}
-async function refreshLogs(){
-  const r = await fetch('/api/server/logs');
-  const j = await r.json();
-  const el = document.getElementById('logs');
-  el.textContent = j.logs || '(лог пуст)';
-  el.scrollTop = el.scrollHeight;
-}
-function toggleLogs(){
-  logsOpen = !logsOpen;
-  document.getElementById('logs').classList.toggle('open', logsOpen);
-  document.getElementById('log_arrow').textContent = logsOpen ? 'Скрыть' : 'Показать';
-  if(logsOpen) refreshLogs();
-}
-function usePrompt(txt){
-  const inp = document.getElementById('chat_input');
-  inp.value = txt;
-  inp.focus();
-}
-function clearChat(){
-  historyMsgs = [];
-  document.getElementById('messages').innerHTML = `
-    <div id="empty_state" class="empty-state">
-      <h1 class="empty-title">Новый диалог</h1>
-      <p id="empty_desc" class="empty-desc">Контекст очищен. Напиши сообщение ниже.</p>
-    </div>`;
-}
-function abortChat(){
-  if(abortCtrl){ abortCtrl.abort(); abortCtrl = null; }
-}
-
-async function sendMessage(){
-  const inp = document.getElementById('chat_input');
-  const text = inp.value.trim();
-  if(!text || abortCtrl) return;
-  inp.value = '';
-  inp.style.height = 'auto';
-
-  const empty = document.getElementById('empty_state');
-  if(empty) empty.remove();
-
-  const list = document.getElementById('messages');
-  const scroll = document.getElementById('chat_scroll');
-
-  const uRow = document.createElement('div');
-  uRow.className = 'msg-row user';
-  uRow.innerHTML = `<div class="msg-bubble">${escHtml(text)}</div>`;
-  list.appendChild(uRow);
-  historyMsgs.push({role:'user', content:text});
-
-  const msgs = [...historyMsgs];
-  const payload = {
-    model: 'local-model',
-    messages: msgs,
-    temperature: 0.7,
-    top_p: 0.95,
-    stream: true,
-    stream_options: {include_usage: true},
-    timings_per_token: true
-  };
-
-  const aRow = document.createElement('div');
-  aRow.className = 'msg-row';
-  const aWrap = document.createElement('div');
-  aWrap.className = 'msg-assistant';
-
-  const thinkEl = document.createElement('details');
-  thinkEl.className = 'think-box';
-  thinkEl.style.display = 'none';
-  thinkEl.open = true;
-  thinkEl.innerHTML = '<summary>Рассуждения модели</summary><div class="think-text"></div>';
-  const thinkText = thinkEl.querySelector('.think-text');
-
-  const ansEl = document.createElement('div');
-  ansEl.innerHTML = '<span style="color:var(--fg-3)">Генерация...</span>';
-  const footEl = document.createElement('div');
-  footEl.className = 'msg-foot num';
-
-  aWrap.appendChild(thinkEl);
-  aWrap.appendChild(ansEl);
-  aWrap.appendChild(footEl);
-  aRow.appendChild(aWrap);
-  list.appendChild(aRow);
-  scroll.scrollTop = scroll.scrollHeight;
-
-  document.getElementById('btn_send').style.display = 'none';
-  document.getElementById('btn_abort').style.display = 'inline-flex';
-  abortCtrl = new AbortController();
-
-  const t0 = performance.now();
-  let tFirst = null;
-  let fullAns = '';
-  let fullThink = '';
-  let lastTimings = null;
-  let lastUsage = null;
-
-  try{
-    const resp = await fetch('/api/chat', {
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(payload),
-      signal:abortCtrl.signal
-    });
-    if(!resp.ok){
-      const errTxt = await resp.text();
-      ansEl.innerHTML = `<span style="color:var(--bad)">${escHtml(errTxt || 'Сервер не готов')}</span>`;
-    } else {
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      while(true){
-        const {value, done} = await reader.read();
-        if(done) break;
-        buf += dec.decode(value, {stream:true});
-        const lines = buf.split('\n');
-        buf = lines.pop();
-        for(const raw of lines){
-          const line = raw.trim();
-          if(!line.startsWith('data:')) continue;
-          const body = line.slice(5).trim();
-          if(body === '[DONE]') continue;
-          try{
-            const obj = JSON.parse(body);
-            if(obj.timings) lastTimings = obj.timings;
-            if(obj.usage) lastUsage = obj.usage;
-            const delta = obj.choices && obj.choices[0] && obj.choices[0].delta;
-            if(delta){
-              if(delta.reasoning_content){
-                if(tFirst === null) tFirst = performance.now();
-                thinkEl.style.display = 'block';
-                fullThink += delta.reasoning_content;
-                thinkText.textContent = fullThink;
-              }
-              if(delta.content){
-                if(tFirst === null) tFirst = performance.now();
-                if(fullThink && thinkEl.open) thinkEl.open = false;
-                fullAns += delta.content;
-                ansEl.innerHTML = renderMarkdown(fullAns);
-              }
-              scroll.scrollTop = scroll.scrollHeight;
+int parse_moe_cache_mib_from_log(const std::string& log_path) {
+    if (log_path.empty()) return 0;
+    std::ifstream in(log_path);
+    if (!in.is_open()) return 0;
+    std::string line;
+    int scanned = 0;
+    while (std::getline(in, line) && scanned++ < 120) {
+        const auto pos = line.find("--moe-cache-mib ");
+        if (pos != std::string::npos) {
+            try {
+                return std::stoi(line.substr(pos + 16));
+            } catch (...) {
             }
-          } catch(_){}
         }
-      }
-      if(fullAns) historyMsgs.push({role:'assistant', content:fullAns});
-      const ttft = tFirst ? ((tFirst - t0) / 1000).toFixed(2) + 's' : '-';
-      const pp = lastTimings && lastTimings.prompt_per_second ? lastTimings.prompt_per_second.toFixed(1) + ' t/s' : '-';
-      const tg = lastTimings && lastTimings.predicted_per_second ? lastTimings.predicted_per_second.toFixed(1) + ' t/s' : '-';
-      const toks = lastUsage ? `${lastUsage.prompt_tokens || 0} in / ${lastUsage.completion_tokens || 0} out` : '';
-      footEl.textContent = `TTFT ${ttft} · Prefill ${pp} · Decode ${tg}${toks ? ' · ' + toks : ''}`;
     }
-  } catch(e){
-    if(e.name === 'AbortError'){
-      footEl.textContent = 'Остановлено пользователем';
-    } else {
-      ansEl.innerHTML = `<span style="color:var(--bad)">Ошибка: ${escHtml(e.message)}</span>`;
-    }
-  } finally {
-    abortCtrl = null;
-    document.getElementById('btn_send').style.display = 'inline-flex';
-    document.getElementById('btn_abort').style.display = 'none';
-  }
+    return 0;
 }
 
-const chatInput = document.getElementById('chat_input');
-chatInput.addEventListener('input', () => {
-  chatInput.style.height = 'auto';
-  chatInput.style.height = Math.min(160, chatInput.scrollHeight) + 'px';
-});
-chatInput.addEventListener('keydown', e => {
-  if(e.key === 'Enter' && !e.shiftKey){
-    e.preventDefault();
-    sendMessage();
-  }
-});
+nlohmann::json run_code_check(const std::string& lang_raw, const std::string& code) {
+#ifdef _WIN32
+    (void) lang_raw;
+    (void) code;
+    return {{"ok", false}, {"output", "Code verification is only supported on Linux/macOS"}, {"duration_ms", 0}};
+#else
+    if (code.empty() || code.size() > 256 * 1024) {
+        return {{"ok", false}, {"output", "Invalid code size (empty or >256 KiB)"}, {"duration_ms", 0}};
+    }
 
-loadProfiles();
-const es = new EventSource('/api/stream');
-es.onopen = () => { document.getElementById('sse_dot').className = 'dot ok'; };
-es.onerror = () => { document.getElementById('sse_dot').className = 'dot bad'; };
-es.onmessage = e => { try{ renderMetrics(JSON.parse(e.data)); }catch(_){} };
-</script>
-</body>
-</html>
-)HTML";
+    std::string lang = lang_raw;
+    std::transform(lang.begin(), lang.end(), lang.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    std::string ext = ".txt";
+    std::string checker;
+    std::string cmd_tpl;
+
+    if (lang == "python" || lang == "py") {
+        ext = ".py";
+        checker = "python3 -m py_compile";
+        cmd_tpl = "timeout 5 python3 -m py_compile \"%FILE%\" 2>&1";
+    } else if (lang == "cpp" || lang == "c++" || lang == "cc" || lang == "cxx") {
+        ext = ".cpp";
+        checker = "g++ -fsyntax-only -std=c++20";
+        cmd_tpl = "timeout 5 g++ -fsyntax-only -std=c++20 -Wall \"%FILE%\" 2>&1";
+    } else if (lang == "c") {
+        ext = ".c";
+        checker = "gcc -fsyntax-only";
+        cmd_tpl = "timeout 5 gcc -fsyntax-only -Wall \"%FILE%\" 2>&1";
+    } else if (lang == "bash" || lang == "sh" || lang == "shell") {
+        ext = ".sh";
+        checker = "bash -n";
+        cmd_tpl = "timeout 5 bash -n \"%FILE%\" 2>&1";
+    } else if (lang == "json") {
+        ext = ".json";
+        checker = "python3 -m json.tool";
+        cmd_tpl = "timeout 5 python3 -m json.tool \"%FILE%\" >/dev/null 2>&1";
+    } else if (lang == "javascript" || lang == "js" || lang == "typescript" || lang == "ts") {
+        ext = (lang == "typescript" || lang == "ts") ? ".ts" : ".js";
+        checker = (lang == "typescript" || lang == "ts") ? "tsc / node --check" : "node --check";
+        cmd_tpl =
+            "if command -v node >/dev/null 2>&1; then timeout 5 node --check \"%FILE%\" 2>&1; "
+            "else timeout 5 python3 -c \"import sys; s=open(sys.argv[1]).read(); "
+            "st=[]; pairs={')':'(',']':'[','}':'{'}; q=None; esc=False; ln=1\n"
+            "for i,c in enumerate(s):\n"
+            "  if c=='\\n': ln+=1\n"
+            "  if q:\n"
+            "    if esc: esc=False\n"
+            "    elif c=='\\\\': esc=True\n"
+            "    elif c==q: q=None\n"
+            "  else:\n"
+            "    if c in '\\\"\\'`': q=c\n"
+            "    elif c in '([{': st.append((c,ln))\n"
+            "    elif c in ')]}':\n"
+            "      if not st or st[-1][0]!=pairs[c]: print(f'Syntax error near line {ln}: unexpected {c}'); sys.exit(1)\n"
+            "      st.pop()\n"
+            "if q: print(f'Unterminated string literal ({q})'); sys.exit(1)\n"
+            "if st: print(f'Unclosed {st[-1][0]} from line {st[-1][1]}'); sys.exit(1)\n"
+            "print('Basic syntax/delimiter check passed (install nodejs for full V8 AST check)')\" \"%FILE%\" 2>&1; fi";
+    } else if (lang == "rust" || lang == "rs") {
+        ext = ".rs";
+        checker = "rustc --emit=metadata";
+        cmd_tpl = "if command -v rustc >/dev/null 2>&1; then timeout 5 rustc --emit=metadata -o /dev/null \"%FILE%\" 2>&1; else echo 'rustc is not installed on this host'; exit 127; fi";
+    } else if (lang == "go") {
+        ext = ".go";
+        checker = "gofmt -e";
+        cmd_tpl = "if command -v gofmt >/dev/null 2>&1; then timeout 5 gofmt -e \"%FILE%\" >/dev/null 2>&1; else echo 'gofmt is not installed on this host'; exit 127; fi";
+    } else if (lang == "html") {
+        ext = ".html";
+        checker = "python3 html.parser";
+        cmd_tpl = "timeout 5 python3 -c \"import sys; from html.parser import HTMLParser; p=HTMLParser(); p.feed(open(sys.argv[1]).read()); p.close(); print('HTML parsed OK')\" \"%FILE%\" 2>&1";
+    } else {
+        return {{"ok", false}, {"language", lang}, {"output", "Unsupported language: " + lang}, {"duration_ms", 0}};
+    }
+
+    static std::atomic<std::uint64_t> seq{0};
+    const auto id = ++seq;
+    const auto tmp_path = (std::filesystem::temp_directory_path() /
+                           ("troxl_check_" + std::to_string(getpid()) + "_" + std::to_string(id) + ext))
+                              .string();
+
+    {
+        std::ofstream out(tmp_path, std::ios::binary);
+        if (!out.is_open()) {
+            return {{"ok", false}, {"output", "Failed to create temporary file"}, {"duration_ms", 0}};
+        }
+        out.write(code.data(), static_cast<std::streamsize>(code.size()));
+    }
+
+    std::string cmd = cmd_tpl;
+    const std::string token = "%FILE%";
+    for (std::size_t pos = 0; (pos = cmd.find(token, pos)) != std::string::npos;) {
+        cmd.replace(pos, token.size(), tmp_path);
+        pos += tmp_path.size();
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string output;
+    int exit_code = -1;
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (pipe) {
+        char buf[512];
+        while (fgets(buf, sizeof(buf), pipe) != nullptr) {
+            if (output.size() < 8192) {
+                output += buf;
+            }
+        }
+        const int st = pclose(pipe);
+        exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+
+    if (exit_code == 0 && output.empty()) {
+        output = "Syntax & compilation check passed (0 errors).";
+    }
+    return {
+        {"ok", exit_code == 0},
+        {"exit_code", exit_code},
+        {"language", lang},
+        {"checker", checker},
+        {"output", output},
+        {"duration_ms", ms},
+    };
+#endif
+}
 
 } // namespace
 
@@ -717,12 +231,25 @@ void MonitorServer::stop_managed_server() {
 nlohmann::json MonitorServer::managed_status_json() {
     std::lock_guard<std::mutex> lock(proc_mu_);
     const bool running = is_managed_running_locked();
+    const int moe_mib = running ? parse_moe_cache_mib_from_log(active_log_path_) : 0;
+    std::error_code ec;
+    bool expert_prof_ready = false;
+    if (std::filesystem::exists(opts_.profiles_dir, ec)) {
+        for (const auto& e : std::filesystem::directory_iterator(opts_.profiles_dir, ec)) {
+            if (e.path().extension() == ".bin") {
+                expert_prof_ready = true;
+                break;
+            }
+        }
+    }
     return nlohmann::json{
         {"running", running},
         {"pid", running ? managed_pid_ : 0},
         {"port", opts_.llama_port},
         {"profile_key", active_profile_key_},
         {"model_path", active_model_path_},
+        {"moe_cache_mib", moe_mib},
+        {"expert_profile_ready", expert_prof_ready},
     };
 }
 
@@ -755,6 +282,8 @@ nlohmann::json MonitorServer::list_profiles_json() const {
             {"model_arch", p.model_arch},
             {"context_size", p.context_size},
             {"goal", p.goal},
+            {"cache_type_k", p.config.cache_type_k},
+            {"cache_type_v", p.config.cache_type_v},
             {"warm_decode_tok_s", p.metrics.warm_decode_tok_s},
             {"vram_used_mib", p.metrics.vram_used_mib},
         });
@@ -824,6 +353,18 @@ int MonitorServer::run() {
         res.set_content(list_profiles_json().dump(), "application/json");
     });
 
+    svr.Post("/api/tools/check_code", [](const httplib::Request& req, httplib::Response& res) {
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            const std::string lang = body.value("language", "python");
+            const std::string code = body.value("code", "");
+            res.set_content(run_code_check(lang, code).dump(), "application/json");
+        } catch (...) {
+            res.status = 400;
+            res.set_content(R"({"ok":false,"output":"Invalid JSON body"})", "application/json");
+        }
+    });
+
     svr.Get("/api/server/health", [this](const httplib::Request&, httplib::Response& res) {
         httplib::Client cli("127.0.0.1", opts_.llama_port);
         cli.set_connection_timeout(1, 0);
@@ -841,7 +382,6 @@ int MonitorServer::run() {
         const std::string req_body = req.body;
         const int llama_port = opts_.llama_port;
 
-        // Быстрая проверка, что llama-server отвечает, до открытия chunked-потока
         {
             httplib::Client probe("127.0.0.1", llama_port);
             probe.set_connection_timeout(1, 0);
@@ -849,7 +389,7 @@ int MonitorServer::run() {
             auto hr = probe.Get("/health");
             if (!hr || hr->status != 200) {
                 res.status = 503;
-                res.set_content("llama-server не готов (запустите профиль и дождитесь статуса Ready)", "text/plain; charset=utf-8");
+                res.set_content("llama-server не готов (запустите профиль и дождитесь статуса Idle)", "text/plain; charset=utf-8");
                 return;
             }
         }
@@ -881,7 +421,7 @@ int MonitorServer::run() {
     });
 
     svr.Get("/api/server/logs", [this](const httplib::Request&, httplib::Response& res) {
-        nlohmann::json j = {{"logs", read_log_tail(50)}};
+        nlohmann::json j = {{"logs", read_log_tail(60)}};
         res.set_content(j.dump(), "application/json");
     });
 
@@ -979,9 +519,12 @@ int MonitorServer::run() {
 #endif
     });
 
-    spdlog::info("Troxl Studio MonitorServer listening on http://{}:{}", opts_.host, opts_.port);
-    const bool ok = svr.listen(opts_.host, opts_.port);
-    return ok ? 0 : 1;
+    spdlog::info("Troxl monitor server listening on http://{}:{}", opts_.host, opts_.port);
+    if (!svr.listen(opts_.host, opts_.port)) {
+        spdlog::error("Failed to bind {}:{}", opts_.host, opts_.port);
+        return 1;
+    }
+    return 0;
 }
 
 } // namespace engine::api
