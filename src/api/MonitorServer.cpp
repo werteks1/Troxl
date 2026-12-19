@@ -534,7 +534,6 @@ async function sendMessage(){
     messages: msgs,
     temperature: 0.7,
     top_p: 0.95,
-    max_tokens: 2048,
     stream: true,
     stream_options: {include_usage: true},
     timings_per_token: true
@@ -861,7 +860,7 @@ int MonitorServer::run() {
             [req_body, llama_port](std::size_t /*offset*/, httplib::DataSink& sink) {
                 httplib::Client cli("127.0.0.1", llama_port);
                 cli.set_connection_timeout(5, 0);
-                cli.set_read_timeout(300, 0);
+                cli.set_read_timeout(1800, 0);
 
                 httplib::Request up_req;
                 up_req.method = "POST";
