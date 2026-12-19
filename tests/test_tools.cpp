@@ -25,9 +25,8 @@ int main() {
     std::filesystem::create_directories(ws, ec);
     const std::string ws_str = ws.string();
 
-    // 1. Workspace jail checks
+    // 1. Workspace jail checks (when workspace_dir is specified)
     std::string err;
-    EXPECT_TRUE(!ToolExecutor::resolve_workspace_path("", "a.txt", err).has_value());
     EXPECT_TRUE(!ToolExecutor::resolve_workspace_path(ws_str, "../outside.txt", err).has_value());
     EXPECT_TRUE(!ToolExecutor::resolve_workspace_path(ws_str, "/etc/passwd", err).has_value());
     EXPECT_TRUE(ToolExecutor::resolve_workspace_path(ws_str, "sub/hello.txt", err).has_value());
@@ -51,9 +50,17 @@ int main() {
     EXPECT_TRUE(l_res.value("ok", false));
     EXPECT_TRUE(l_res.value("output", "").find("hello.txt") != std::string::npos);
 
-    // 3. Blocked when workspace is empty
-    const auto blocked = ToolExecutor::execute("read_file", {{"path", "sub/hello.txt"}}, "");
-    EXPECT_TRUE(!blocked.value("ok", true));
+    // 3. Unrestricted mode when workspace is empty (works without a pinned project folder)
+    const auto free_path = ToolExecutor::resolve_workspace_path("", (ws / "sub/hello.txt").string(), err);
+    EXPECT_TRUE(free_path.has_value());
+    const auto free_read = ToolExecutor::execute("read_file", {{"path", (ws / "sub/hello.txt").string()}}, "");
+    EXPECT_TRUE(free_read.value("ok", false));
+    EXPECT_TRUE(free_read.value("output", "").find("hello Troxl") != std::string::npos);
+    const auto free_list = ToolExecutor::execute("list_files", {{"path", ws_str}}, "");
+    EXPECT_TRUE(free_list.value("ok", false));
+    const auto free_shell = ToolExecutor::execute("run_shell", {{"command", "echo free_mode_ok"}}, "");
+    EXPECT_TRUE(free_shell.value("ok", false));
+    EXPECT_TRUE(free_shell.value("output", "").find("free_mode_ok") != std::string::npos);
 
     // 4. check_code & run_code
     const auto chk_ok = ToolExecutor::execute("check_code", {{"language", "python"}, {"code", "def f(x):\n    return x + 1\n"}}, "");

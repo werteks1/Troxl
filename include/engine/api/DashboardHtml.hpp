@@ -646,9 +646,9 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
             <div class="s-hint">Запусти на этом ПК: ./build/engine worker --port 8091</div>
           </div>
           <div class="s-field">
-            <div class="s-row"><span class="s-lbl">Рабочая папка</span><span class="s-hint">файлы и терминал</span></div>
-            <input type="text" id="s_workspace" class="s-input" placeholder="/путь/к/папке/проекта" oninput="updateSetting('workspaceDir', this.value.trim())">
-            <div class="s-hint">Если пусто — чтение/запись файлов и терминал отключены</div>
+            <div class="s-row"><span class="s-lbl">Рабочая папка</span><span class="s-hint">необязательно</span></div>
+            <input type="text" id="s_workspace" class="s-input" placeholder="Необязательно (пусто = без привязки к папке)" oninput="updateSetting('workspaceDir', this.value.trim())">
+            <div class="s-hint">Если указана — ограничивает файлы и терминал этой папкой. Если пусто — работает без привязки к папке.</div>
           </div>
         </div>
 
@@ -851,15 +851,15 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
         <h3>Connect your tools</h3>
         <div class="arow">
           <span class="k">Troxl OpenAI API</span>
-          <span class="v"><span id="ab_url">—</span> <button class="copy-btn" onclick="copyText('ab_url')">Copy</button></span>
+          <span class="v"><span id="ab_url">—</span> <button class="copy-btn" onclick="copyText('ab_url', this)">Copy</button></span>
         </div>
         <div class="arow">
           <span class="k">Direct llama-server</span>
-          <span class="v"><span id="ab_direct_url">—</span> <button class="copy-btn" onclick="copyText('ab_direct_url')">Copy</button></span>
+          <span class="v"><span id="ab_direct_url">—</span> <button class="copy-btn" onclick="copyText('ab_direct_url', this)">Copy</button></span>
         </div>
         <div class="arow">
           <span class="k">Code verifier API</span>
-          <span class="v"><span id="ab_tool_url">—</span> <button class="copy-btn" onclick="copyText('ab_tool_url')">Copy</button></span>
+          <span class="v"><span id="ab_tool_url">—</span> <button class="copy-btn" onclick="copyText('ab_tool_url', this)">Copy</button></span>
         </div>
       </div>
     </div>
@@ -1769,7 +1769,7 @@ function buildMessagesForApi(chat) {
     const hasWs = !!(s.workspaceDir && s.workspaceDir.trim());
     const toolHint = hasWs
       ? `You have access to agent tools: check_code, run_code, web_search, fetch_url, system_info, and workspace tools (list_files, read_file, write_file, edit_file, run_shell) inside workspace "${s.workspaceDir.trim()}". Use them when helpful.`
-      : "You have access to agent tools: check_code, run_code, web_search, fetch_url, system_info. Use them when helpful to verify code, run calculations, or look up facts.";
+      : "You have access to all agent tools: check_code, run_code, web_search, fetch_url, system_info, list_files, read_file, write_file, edit_file, run_shell. No workspace folder is pinned, so relative paths resolve from the user's home directory and full paths are allowed.";
     sys = sys ? (sys + "\n\n" + toolHint) : toolHint;
   }
   if (sys) out.push({ role: "system", content: sys });
@@ -1869,8 +1869,7 @@ async function runGenerationForChat(chatId) {
 
   try {
     for (let round = 0; round < 10; round++) {
-      const hasWs = !!(s.workspaceDir && s.workspaceDir.trim());
-      const activeToolSchemas = hasWs ? [...AGENT_TOOLS_BASE, ...AGENT_TOOLS_WORKSPACE] : AGENT_TOOLS_BASE;
+      const activeToolSchemas = [...AGENT_TOOLS_BASE, ...AGENT_TOOLS_WORKSPACE];
       const payload = {
         model: "local-model",
         messages: apiMessages,
@@ -2351,7 +2350,37 @@ async function refreshLogs() {
   } catch {}
 }
 setInterval(refreshLogs, 2500);
-function copyText(id) { navigator.clipboard?.writeText(document.getElementById(id).textContent); }
+async function copyText(id, btn) {
+  const el = document.getElementById(id);
+  const txt = el ? el.textContent.trim() : "";
+  if (!txt || txt === "—") return;
+  let copied = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(txt); copied = true; } catch {}
+  }
+  if (!copied) {
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    try { copied = document.execCommand("copy"); } catch {}
+    document.body.removeChild(ta);
+  }
+  if (btn && copied) {
+    const prev = btn.textContent;
+    btn.textContent = "✓ Скопировано";
+    btn.style.borderColor = "var(--accent)";
+    btn.style.color = "var(--accent-hi)";
+    setTimeout(() => {
+      btn.textContent = prev;
+      btn.style.borderColor = "";
+      btn.style.color = "";
+    }, 1500);
+  }
+}
 
 function addRecentReq(rec) {
   recentReqs.unshift(rec);
@@ -2373,6 +2402,13 @@ syncSettingsUI();
 renderSidebar();
 renderActiveChat();
 loadProfiles();
+{
+  const host = location.hostname || "127.0.0.1";
+  document.getElementById("ab_url").textContent = `${location.origin}/v1`;
+  document.getElementById("ab_direct_url").textContent = `http://${host}:8081/v1`;
+  document.getElementById("ab_tool_url").textContent = `${location.origin}/api/tools/check_code`;
+}
+syncApiDefaultsDebounced();
 connectStream();
 </script>
 </body>

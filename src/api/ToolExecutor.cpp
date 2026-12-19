@@ -421,6 +421,28 @@ print(text[:max_c])
     };
 }
 
+std::filesystem::path default_base_dir() {
+    std::error_code ec;
+    const char* home = std::getenv("HOME");
+    if (home != nullptr && *home != '\0' && std::filesystem::is_directory(home, ec)) {
+        const auto canon = std::filesystem::canonical(home, ec);
+        if (!ec) {
+            return canon;
+        }
+    }
+    return std::filesystem::current_path(ec);
+}
+
+std::filesystem::path expand_tilde_path(const std::string& raw) {
+    if (raw == "~") {
+        return default_base_dir();
+    }
+    if (raw.rfind("~/", 0) == 0) {
+        return default_base_dir() / raw.substr(2);
+    }
+    return std::filesystem::path(raw);
+}
+
 nlohmann::json exec_list_files(const nlohmann::json& args, const std::string& workspace_dir) {
     std::string err;
     const std::string sub = args.value("path", ".");
@@ -430,7 +452,9 @@ nlohmann::json exec_list_files(const nlohmann::json& args, const std::string& wo
         return {{"ok", false}, {"output", err}};
     }
     std::error_code ec;
-    const auto root = std::filesystem::canonical(workspace_dir, ec);
+    const auto rel_base = workspace_dir.empty()
+                              ? *target_opt
+                              : std::filesystem::canonical(expand_tilde_path(workspace_dir), ec);
     if (!std::filesystem::is_directory(*target_opt, ec)) {
         return {{"ok", false}, {"output", "Target path is not a directory"}};
     }
@@ -446,7 +470,7 @@ nlohmann::json exec_list_files(const nlohmann::json& args, const std::string& wo
         } else if (it.depth() >= 3 && it->is_directory(ec)) {
             it.disable_recursion_pending();
         }
-        const auto rel = std::filesystem::relative(it->path(), root, ec).string();
+        const auto rel = std::filesystem::relative(it->path(), rel_base, ec).string();
         if (it->is_directory(ec)) {
             oss << "[DIR]  " << rel << "/\n";
         } else {
@@ -600,21 +624,30 @@ std::optional<std::filesystem::path> ToolExecutor::resolve_workspace_path(
     const std::string& workspace_dir,
     const std::string& rel_or_abs,
     std::string& err_out) {
-    if (workspace_dir.empty()) {
-        err_out = "Рабочая папка не указана. Укажите существующую папку в Настройках чата.";
-        return std::nullopt;
-    }
     std::error_code ec;
-    if (!std::filesystem::is_directory(workspace_dir, ec)) {
+    if (workspace_dir.empty()) {
+        const auto base = default_base_dir();
+        const auto input_path = expand_tilde_path(rel_or_abs.empty() ? "." : rel_or_abs);
+        const auto candidate = input_path.is_absolute() ? input_path : (base / input_path);
+        const auto resolved = std::filesystem::weakly_canonical(candidate, ec);
+        if (ec) {
+            err_out = "Некорректный путь: " + ec.message();
+            return std::nullopt;
+        }
+        return resolved;
+    }
+
+    const auto ws_expanded = expand_tilde_path(workspace_dir);
+    if (!std::filesystem::is_directory(ws_expanded, ec)) {
         err_out = "Рабочая папка не существует: " + workspace_dir;
         return std::nullopt;
     }
-    const auto root = std::filesystem::canonical(workspace_dir, ec);
+    const auto root = std::filesystem::canonical(ws_expanded, ec);
     if (ec) {
         err_out = "Не удалось разрешить путь рабочей папки: " + ec.message();
         return std::nullopt;
     }
-    const std::filesystem::path input_path(rel_or_abs.empty() ? "." : rel_or_abs);
+    const auto input_path = expand_tilde_path(rel_or_abs.empty() ? "." : rel_or_abs);
     const std::filesystem::path candidate = input_path.is_absolute() ? input_path : (root / input_path);
     const auto resolved = std::filesystem::weakly_canonical(candidate, ec);
     if (ec) {
