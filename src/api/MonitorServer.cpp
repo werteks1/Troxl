@@ -492,19 +492,52 @@ int MonitorServer::run() {
                 cli.set_connection_timeout(5, 0);
                 cli.set_read_timeout(1800, 0);
 
+                int upstream_status = 200;
+                std::string upstream_err_body;
+
                 httplib::Request up_req;
                 up_req.method = "POST";
                 up_req.path = "/v1/chat/completions";
                 up_req.body = req_body;
                 up_req.set_header("Content-Type", "application/json");
-                up_req.content_receiver = [&sink](const char* data, std::size_t len, std::uint64_t, std::uint64_t) {
+                up_req.response_handler = [&upstream_status](const httplib::Response& up_res) {
+                    upstream_status = up_res.status;
+                    return true;
+                };
+                up_req.content_receiver = [&sink, &upstream_status, &upstream_err_body](
+                                              const char* data, std::size_t len, std::uint64_t, std::uint64_t) {
+                    if (upstream_status >= 400) {
+                        if (upstream_err_body.size() < 8192) {
+                            upstream_err_body.append(data, std::min<std::size_t>(len, 8192 - upstream_err_body.size()));
+                        }
+                        return true;
+                    }
                     if (!sink.is_writable()) {
                         return false;
                     }
                     return sink.write(data, len);
                 };
 
-                cli.send(up_req);
+                auto send_res = cli.send(up_req);
+                if (!send_res) {
+                    const std::string err_ev =
+                        "data: {\"error\":{\"message\":\"Не удалось подключиться к llama-server\"}}\n\n";
+                    sink.write(err_ev.data(), err_ev.size());
+                } else if (upstream_status >= 400) {
+                    std::string err_json;
+                    try {
+                        auto parsed = nlohmann::json::parse(upstream_err_body);
+                        if (parsed.is_object() && parsed.contains("error")) {
+                            err_json = parsed.dump();
+                        } else {
+                            err_json = nlohmann::json{{"error", {{"code", upstream_status}, {"message", upstream_err_body}}}}.dump();
+                        }
+                    } catch (...) {
+                        err_json = nlohmann::json{{"error", {{"code", upstream_status}, {"message", upstream_err_body}}}}.dump();
+                    }
+                    const std::string err_ev = "data: " + err_json + "\n\n";
+                    sink.write(err_ev.data(), err_ev.size());
+                }
                 sink.done();
                 return false;
             });

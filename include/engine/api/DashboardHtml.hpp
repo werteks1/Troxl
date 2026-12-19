@@ -587,6 +587,7 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
               <button data-v="low" onclick="updateSetting('thinkMode','low')">Низк</button>
               <button data-v="medium" onclick="updateSetting('thinkMode','medium')">Сред</button>
               <button data-v="high" onclick="updateSetting('thinkMode','high')">Выс</button>
+              <button data-v="xhigh" onclick="updateSetting('thinkMode','xhigh')">Макс</button>
             </div>
           </div>
           <div class="s-field">
@@ -1214,7 +1215,9 @@ function buildApiDefaultsPayload() {
   if (s.thinkMode === "off") {
     defs.reasoning_budget_tokens = 0;
   } else {
-    defs.reasoning_effort = s.thinkMode;
+    if (s.thinkMode === "low" || s.thinkMode === "high" || s.thinkMode === "xhigh") {
+      defs.reasoning_effort = s.thinkMode;
+    }
     if (s.thinkBudget > 0) defs.reasoning_budget_tokens = s.thinkBudget;
   }
   if (s.maxTokens !== "" && !isNaN(parseInt(s.maxTokens, 10))) {
@@ -1868,6 +1871,7 @@ async function runGenerationForChat(chatId) {
   const apiMessages = buildMessagesForApi(chat);
 
   try {
+    let skipEffortFallback = false;
     for (let round = 0; round < 10; round++) {
       const activeToolSchemas = [...AGENT_TOOLS_BASE, ...AGENT_TOOLS_WORKSPACE];
       const payload = {
@@ -1884,7 +1888,9 @@ async function runGenerationForChat(chatId) {
       if (s.thinkMode === "off") {
         payload.reasoning_budget_tokens = 0;
       } else {
-        payload.reasoning_effort = s.thinkMode;
+        if (!skipEffortFallback && (s.thinkMode === "low" || s.thinkMode === "high" || s.thinkMode === "xhigh")) {
+          payload.reasoning_effort = s.thinkMode;
+        }
         if (s.thinkBudget > 0) payload.reasoning_budget_tokens = s.thinkBudget;
       }
       if (s.maxTokens !== "" && !isNaN(parseInt(s.maxTokens, 10))) {
@@ -1916,6 +1922,8 @@ async function runGenerationForChat(chatId) {
       let thinkToks = 0;
       let tThinkStart = 0;
       let lastPaint = 0;
+      let streamError = null;
+      let retryWithoutEffort = false;
       const toolCallsMap = {};
 
       const repaintIfActive = (force) => {
@@ -1941,6 +1949,17 @@ async function runGenerationForChat(chatId) {
           if (dataStr === "[DONE]") continue;
           let j;
           try { j = JSON.parse(dataStr); } catch { continue; }
+
+          if (j.error) {
+            const errMsg = (typeof j.error === "string") ? j.error : (j.error.message || JSON.stringify(j.error));
+            if (payload.reasoning_effort && errMsg.includes("reasoning_effort") && !skipEffortFallback) {
+              skipEffortFallback = true;
+              retryWithoutEffort = true;
+            } else {
+              streamError = errMsg;
+            }
+            break;
+          }
 
           if (j.usage) {
             lastPrompt = j.usage.prompt_tokens || lastPrompt;
@@ -1987,6 +2006,22 @@ async function runGenerationForChat(chatId) {
             }
           }
         }
+        if (streamError || retryWithoutEffort) break;
+      }
+      if (!streamError && !retryWithoutEffort && buf.trim().startsWith("{")) {
+        try {
+          const rem = JSON.parse(buf.trim());
+          if (rem.error) streamError = (typeof rem.error === "string") ? rem.error : (rem.error.message || JSON.stringify(rem.error));
+        } catch {}
+      }
+      if (retryWithoutEffort) {
+        round--;
+        continue;
+      }
+      if (streamError) {
+        assistantMsg.content += (assistantMsg.content ? "\n\n" : "") + "Ошибка сервера: " + streamError;
+        repaintIfActive(true);
+        break;
       }
       repaintIfActive(true);
 
