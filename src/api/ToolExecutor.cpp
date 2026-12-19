@@ -624,19 +624,12 @@ std::optional<std::filesystem::path> ToolExecutor::resolve_workspace_path(
     const std::string& workspace_dir,
     const std::string& rel_or_abs,
     std::string& err_out) {
-    std::error_code ec;
     if (workspace_dir.empty()) {
-        const auto base = default_base_dir();
-        const auto input_path = expand_tilde_path(rel_or_abs.empty() ? "." : rel_or_abs);
-        const auto candidate = input_path.is_absolute() ? input_path : (base / input_path);
-        const auto resolved = std::filesystem::weakly_canonical(candidate, ec);
-        if (ec) {
-            err_out = "Некорректный путь: " + ec.message();
-            return std::nullopt;
-        }
-        return resolved;
+        err_out = "Рабочая папка не указана: создание и редактирование файлов на диске отключено. Используйте check_code / run_code для проверки и выведите полный код прямо в чат.";
+        return std::nullopt;
     }
 
+    std::error_code ec;
     const auto ws_expanded = expand_tilde_path(workspace_dir);
     if (!std::filesystem::is_directory(ws_expanded, ec)) {
         err_out = "Рабочая папка не существует: " + workspace_dir;

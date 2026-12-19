@@ -648,8 +648,8 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
           </div>
           <div class="s-field">
             <div class="s-row"><span class="s-lbl">Рабочая папка</span><span class="s-hint">необязательно</span></div>
-            <input type="text" id="s_workspace" class="s-input" placeholder="Необязательно (пусто = без привязки к папке)" oninput="updateSetting('workspaceDir', this.value.trim())">
-            <div class="s-hint">Если указана — ограничивает файлы и терминал этой папкой. Если пусто — работает без привязки к папке.</div>
+            <input type="text" id="s_workspace" class="s-input" placeholder="Не указана (только проверка кода и ответ в чат)" oninput="updateSetting('workspaceDir', this.value.trim())">
+            <div class="s-hint">Без папки файлы на диске не создаются: ИИ проверяет код в песочнице и пишет ответ в чат. Укажите папку для работы с файлами.</div>
           </div>
         </div>
 
@@ -1771,8 +1771,8 @@ function buildMessagesForApi(chat) {
   if (s.toolsEnabled) {
     const hasWs = !!(s.workspaceDir && s.workspaceDir.trim());
     const toolHint = hasWs
-      ? `You have access to agent tools: check_code, run_code, web_search, fetch_url, system_info, and workspace tools (list_files, read_file, write_file, edit_file, run_shell) inside workspace "${s.workspaceDir.trim()}". Use them when helpful.`
-      : "You have access to all agent tools: check_code, run_code, web_search, fetch_url, system_info, list_files, read_file, write_file, edit_file, run_shell. No workspace folder is pinned, so relative paths resolve from the user's home directory and full paths are allowed.";
+      ? `You have access to agent tools: check_code, run_code, web_search, fetch_url, system_info, and workspace tools (list_files, read_file, write_file, edit_file, run_shell) inside workspace "${s.workspaceDir.trim()}". Only create or modify files when the user asks to work on files in the workspace; otherwise present your answer directly in chat.`
+      : "You have access to sandbox and research tools: check_code, run_code, web_search, fetch_url, system_info. No workspace folder is specified, so do NOT try to create or save files on disk. Use check_code or run_code to verify and test your code in the temporary sandbox, and ALWAYS write the complete source code and explanation directly in your chat message.";
     sys = sys ? (sys + "\n\n" + toolHint) : toolHint;
   }
   if (sys) out.push({ role: "system", content: sys });
@@ -1873,7 +1873,8 @@ async function runGenerationForChat(chatId) {
   try {
     let skipEffortFallback = false;
     for (let round = 0; round < 10; round++) {
-      const activeToolSchemas = [...AGENT_TOOLS_BASE, ...AGENT_TOOLS_WORKSPACE];
+      const hasWs = !!(s.workspaceDir && s.workspaceDir.trim());
+      const activeToolSchemas = hasWs ? [...AGENT_TOOLS_BASE, ...AGENT_TOOLS_WORKSPACE] : AGENT_TOOLS_BASE;
       const payload = {
         model: "local-model",
         messages: apiMessages,
