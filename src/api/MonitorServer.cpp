@@ -265,8 +265,13 @@ nlohmann::json MonitorServer::list_profiles_json() const {
                 continue;
             }
             const std::string key = entry.path().stem().string();
+            if (key == "chat_defaults") {
+                continue;
+            }
             if (auto p = optimizer::AutoTuner::load_profile(opts_.profiles_dir, key)) {
-                profiles.push_back(std::move(*p));
+                if (!p->model_path.empty() && !p->profile_key.empty()) {
+                    profiles.push_back(std::move(*p));
+                }
             }
         }
     }

@@ -465,7 +465,10 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
     <aside id="chat_sidebar" class="chat-sidebar hidden">
       <div class="sidebar-head">
         <span class="sidebar-title">История чатов</span>
-        <button class="btn" style="padding:3px 9px;font-size:12px;" onclick="createNewChat()">+ Новый</button>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button class="btn" style="padding:3px 9px;font-size:12px;" onclick="createNewChat()">+ Новый</button>
+          <button class="mini-ico" onclick="updateSetting('showChatsList', false)" title="Свернуть панель">«</button>
+        </div>
       </div>
       <div id="sidebar_list" class="sidebar-list"></div>
     </aside>
@@ -500,6 +503,9 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
 
           <div class="composer-bar">
             <div class="composer-left">
+              <button id="sidebar_toggle_btn" class="icon-btn" onclick="updateSetting('showChatsList', !appState.settings.showChatsList)" title="Показать / скрыть историю чатов">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+              </button>
               <button class="icon-btn" onclick="document.getElementById('file_input').click()" title="Прикрепить файлы (.txt, .md, .json, .csv, .py, .cpp, .js и др.)">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
               </button>
@@ -530,7 +536,7 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
     <aside id="settings_drawer" class="settings-drawer hidden">
       <div class="drawer-head">
         <h3>Настройки чата</h3>
-        <button class="mini-ico" onclick="toggleSettingsDrawer()" title="Свернуть">✕</button>
+        <button class="mini-ico" onclick="toggleSettingsDrawer()" title="Свернуть правую панель">»</button>
       </div>
       <div class="drawer-body">
 
@@ -896,6 +902,15 @@ function loadState() {
       appState.activeChatId = parsed.activeChatId || null;
     }
   } catch (e) {}
+  // Deduplicate empty chats on load (keep at most one empty chat)
+  let seenEmpty = false;
+  appState.chats = appState.chats.filter(c => {
+    if (!c.messages || c.messages.length === 0) {
+      if (seenEmpty) return false;
+      seenEmpty = true;
+    }
+    return true;
+  });
   if (!appState.chats.length) {
     const c = makeEmptyChat();
     appState.chats.push(c);
@@ -973,6 +988,8 @@ function syncSettingsUI() {
   document.getElementById("s_api_defaults").checked = !!s.applyToApiClients;
 
   document.getElementById("chat_sidebar").classList.toggle("hidden", !s.showChatsList);
+  const stBtn = document.getElementById("sidebar_toggle_btn");
+  if (stBtn) stBtn.classList.toggle("active", !!s.showChatsList);
 }
 
 function buildApiDefaultsPayload() {
@@ -1172,9 +1189,19 @@ function renderSidebar() {
 }
 
 function createNewChat() {
-  const c = makeEmptyChat();
-  appState.chats.unshift(c);
-  appState.activeChatId = c.id;
+  const cur = getActiveChat();
+  if (cur && cur.messages.length === 0) {
+    document.getElementById("chat_input").focus();
+    return;
+  }
+  const existingEmpty = appState.chats.find(c => c.messages.length === 0);
+  if (existingEmpty) {
+    appState.activeChatId = existingEmpty.id;
+  } else {
+    const c = makeEmptyChat();
+    appState.chats.unshift(c);
+    appState.activeChatId = c.id;
+  }
   draftAttachments = [];
   renderDraftAttachments();
   hideError();
@@ -1198,6 +1225,7 @@ function renameChat(id) {
   const next = prompt("Новое название чата:", c.title);
   if (next && next.trim()) {
     c.title = next.trim().slice(0, 80);
+    c.titleManual = true;
     saveState();
     renderSidebar();
   }
@@ -1715,6 +1743,12 @@ async function runGenerationForChat(chatId) {
     const dur = (performance.now() - tStartAll) / 1000;
     assistantMsg.meta = `${lastTG > 0 ? lastTG.toFixed(1) + " tok/s · " : ""}${lastOut} tok · ${dur.toFixed(1)}s` + (totalToolCalls ? ` · tools: ${totalToolCalls}` : "");
     addRecentReq({ time: new Date().toTimeString().slice(0,8), status: "Done", ok: true, prompt: lastPrompt, output: lastOut, pp: lastPP, tg: lastTG, tools: totalToolCalls, dur });
+
+    // Auto-generate concise chat title from AI after the first assistant answer
+    if (!chat.titleGenerated && !chat.titleManual && assistantMsg.content) {
+      chat.titleGenerated = true;
+      autoTitleChat(chat.id);
+    }
   } catch (e) {
     if (e.name !== "AbortError") {
       assistantMsg.content += (assistantMsg.content ? "\n\n" : "") + "Ошибка: " + e.message;
@@ -1736,6 +1770,62 @@ async function runGenerationForChat(chatId) {
       enqueueAndStart(chatId, nextDraft);
     }
   }
+}
+
+async function autoTitleChat(chatId) {
+  const chat = getChatById(chatId);
+  if (!chat || chat.titleManual) return;
+  const uMsg = chat.messages.find(m => m.role === "user");
+  const aMsg = chat.messages.find(m => m.role === "assistant" && m.content);
+  if (!uMsg || !aMsg) return;
+  const uTxt = (uMsg.displayText || uMsg.content || "").slice(0, 260);
+  const aTxt = (aMsg.content || "").slice(0, 320);
+  try {
+    const resp = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "local-model",
+        messages: [
+          { role: "system", content: "Ты придумываешь короткие названия для чатов. Ответь ТОЛЬКО названием из 2-5 слов на языке диалога, без кавычек, без точки в конце, без пояснений." },
+          { role: "user", content: `Пользователь: ${uTxt}\nАссистент: ${aTxt}` }
+        ],
+        temperature: 0.3,
+        max_tokens: 24,
+        stream: true,
+        reasoning_budget_tokens: 0,
+        chat_template_kwargs: { enable_thinking: false }
+      })
+    });
+    if (!resp.ok) return;
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", title = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const line of lines) {
+        const st = line.trim();
+        if (!st.startsWith("data:")) continue;
+        const dStr = st.slice(5).trim();
+        if (dStr === "[DONE]") continue;
+        try {
+          const j = JSON.parse(dStr);
+          const tok = j.choices?.[0]?.delta?.content;
+          if (tok) title += tok;
+        } catch {}
+      }
+    }
+    title = title.replace(/^["«'`*\s]+|["»'`*.\s]+$/g, "").split("\n")[0].trim();
+    if (title && !chat.titleManual) {
+      chat.title = title.slice(0, 56);
+      saveState();
+      renderSidebar();
+    }
+  } catch {}
 }
 
 /* ==================== CONTEXT & TELEMETRY ==================== */
