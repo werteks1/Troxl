@@ -1,5 +1,6 @@
 #include "engine/api/MonitorServer.hpp"
 #include "engine/api/DashboardHtml.hpp"
+#include "engine/api/ToolExecutor.hpp"
 #include "engine/optimizer/AutoTuner.hpp"
 
 #include <httplib.h>
@@ -47,135 +48,11 @@ int parse_moe_cache_mib_from_log(const std::string& log_path) {
     return 0;
 }
 
-nlohmann::json run_code_check(const std::string& lang_raw, const std::string& code) {
-#ifdef _WIN32
-    (void) lang_raw;
-    (void) code;
-    return {{"ok", false}, {"output", "Code verification is only supported on Linux/macOS"}, {"duration_ms", 0}};
-#else
-    if (code.empty() || code.size() > 256 * 1024) {
-        return {{"ok", false}, {"output", "Invalid code size (empty or >256 KiB)"}, {"duration_ms", 0}};
-    }
-
-    std::string lang = lang_raw;
-    std::transform(lang.begin(), lang.end(), lang.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-    std::string ext = ".txt";
-    std::string checker;
-    std::string cmd_tpl;
-
-    if (lang == "python" || lang == "py") {
-        ext = ".py";
-        checker = "python3 -m py_compile";
-        cmd_tpl = "timeout 5 python3 -m py_compile \"%FILE%\" 2>&1";
-    } else if (lang == "cpp" || lang == "c++" || lang == "cc" || lang == "cxx") {
-        ext = ".cpp";
-        checker = "g++ -fsyntax-only -std=c++20";
-        cmd_tpl = "timeout 5 g++ -fsyntax-only -std=c++20 -Wall \"%FILE%\" 2>&1";
-    } else if (lang == "c") {
-        ext = ".c";
-        checker = "gcc -fsyntax-only";
-        cmd_tpl = "timeout 5 gcc -fsyntax-only -Wall \"%FILE%\" 2>&1";
-    } else if (lang == "bash" || lang == "sh" || lang == "shell") {
-        ext = ".sh";
-        checker = "bash -n";
-        cmd_tpl = "timeout 5 bash -n \"%FILE%\" 2>&1";
-    } else if (lang == "json") {
-        ext = ".json";
-        checker = "python3 -m json.tool";
-        cmd_tpl = "timeout 5 python3 -m json.tool \"%FILE%\" >/dev/null 2>&1";
-    } else if (lang == "javascript" || lang == "js" || lang == "typescript" || lang == "ts") {
-        ext = (lang == "typescript" || lang == "ts") ? ".ts" : ".js";
-        checker = (lang == "typescript" || lang == "ts") ? "tsc / node --check" : "node --check";
-        cmd_tpl =
-            "if command -v node >/dev/null 2>&1; then timeout 5 node --check \"%FILE%\" 2>&1; "
-            "else timeout 5 python3 -c \"import sys; s=open(sys.argv[1]).read(); "
-            "st=[]; pairs={')':'(',']':'[','}':'{'}; q=None; esc=False; ln=1\n"
-            "for i,c in enumerate(s):\n"
-            "  if c=='\\n': ln+=1\n"
-            "  if q:\n"
-            "    if esc: esc=False\n"
-            "    elif c=='\\\\': esc=True\n"
-            "    elif c==q: q=None\n"
-            "  else:\n"
-            "    if c in '\\\"\\'`': q=c\n"
-            "    elif c in '([{': st.append((c,ln))\n"
-            "    elif c in ')]}':\n"
-            "      if not st or st[-1][0]!=pairs[c]: print(f'Syntax error near line {ln}: unexpected {c}'); sys.exit(1)\n"
-            "      st.pop()\n"
-            "if q: print(f'Unterminated string literal ({q})'); sys.exit(1)\n"
-            "if st: print(f'Unclosed {st[-1][0]} from line {st[-1][1]}'); sys.exit(1)\n"
-            "print('Basic syntax/delimiter check passed (install nodejs for full V8 AST check)')\" \"%FILE%\" 2>&1; fi";
-    } else if (lang == "rust" || lang == "rs") {
-        ext = ".rs";
-        checker = "rustc --emit=metadata";
-        cmd_tpl = "if command -v rustc >/dev/null 2>&1; then timeout 5 rustc --emit=metadata -o /dev/null \"%FILE%\" 2>&1; else echo 'rustc is not installed on this host'; exit 127; fi";
-    } else if (lang == "go") {
-        ext = ".go";
-        checker = "gofmt -e";
-        cmd_tpl = "if command -v gofmt >/dev/null 2>&1; then timeout 5 gofmt -e \"%FILE%\" >/dev/null 2>&1; else echo 'gofmt is not installed on this host'; exit 127; fi";
-    } else if (lang == "html") {
-        ext = ".html";
-        checker = "python3 html.parser";
-        cmd_tpl = "timeout 5 python3 -c \"import sys; from html.parser import HTMLParser; p=HTMLParser(); p.feed(open(sys.argv[1]).read()); p.close(); print('HTML parsed OK')\" \"%FILE%\" 2>&1";
-    } else {
-        return {{"ok", false}, {"language", lang}, {"output", "Unsupported language: " + lang}, {"duration_ms", 0}};
-    }
-
-    static std::atomic<std::uint64_t> seq{0};
-    const auto id = ++seq;
-    const auto tmp_path = (std::filesystem::temp_directory_path() /
-                           ("troxl_check_" + std::to_string(getpid()) + "_" + std::to_string(id) + ext))
-                              .string();
-
-    {
-        std::ofstream out(tmp_path, std::ios::binary);
-        if (!out.is_open()) {
-            return {{"ok", false}, {"output", "Failed to create temporary file"}, {"duration_ms", 0}};
-        }
-        out.write(code.data(), static_cast<std::streamsize>(code.size()));
-    }
-
-    std::string cmd = cmd_tpl;
-    const std::string token = "%FILE%";
-    for (std::size_t pos = 0; (pos = cmd.find(token, pos)) != std::string::npos;) {
-        cmd.replace(pos, token.size(), tmp_path);
-        pos += tmp_path.size();
-    }
-
-    const auto t0 = std::chrono::steady_clock::now();
-    std::string output;
-    int exit_code = -1;
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (pipe) {
-        char buf[512];
-        while (fgets(buf, sizeof(buf), pipe) != nullptr) {
-            if (output.size() < 8192) {
-                output += buf;
-            }
-        }
-        const int st = pclose(pipe);
-        exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-    }
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - t0)
-                        .count();
-
-    std::error_code ec;
-    std::filesystem::remove(tmp_path, ec);
-
-    if (exit_code == 0 && output.empty()) {
-        output = "Syntax & compilation check passed (0 errors).";
-    }
-    return {
-        {"ok", exit_code == 0},
-        {"exit_code", exit_code},
-        {"language", lang},
-        {"checker", checker},
-        {"output", output},
-        {"duration_ms", ms},
-    };
-#endif
+void set_cors_headers(httplib::Response& res) {
+    res.set_header("Access-Control-Allow-Origin", "*");
+    res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.set_header("Access-Control-Allow-Private-Network", "true");
 }
 
 } // namespace
@@ -394,15 +271,77 @@ std::string MonitorServer::merge_api_defaults(const std::string& raw_body) {
 int MonitorServer::run() {
     httplib::Server svr;
 
-    svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
-        static const std::string kHtml = build_dashboard_html();
-        res.set_content(kHtml, "text/html; charset=utf-8");
+    svr.set_post_routing_handler([](const httplib::Request&, httplib::Response& res) {
+        set_cors_headers(res);
+    });
+
+    svr.Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) {
+        res.status = 204;
+    });
+
+    svr.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+        res.set_content(nlohmann::json{
+            {"ok", true},
+            {"mode", opts_.worker_only ? "worker" : "server"},
+            {"default_workspace", opts_.default_workspace_dir},
+        }.dump(), "application/json");
+    });
+
+    svr.Get("/api/tools", [this](const httplib::Request&, httplib::Response& res) {
+        res.set_content(nlohmann::json{
+            {"ok", true},
+            {"default_workspace", opts_.default_workspace_dir},
+            {"tools", ToolExecutor::tool_schemas_json(true)},
+        }.dump(), "application/json");
+    });
+
+    svr.Post("/api/tools/execute", [this](const httplib::Request& req, httplib::Response& res) {
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            const std::string tool = body.value("tool", "");
+            const auto args = body.contains("arguments") && body["arguments"].is_object()
+                                  ? body["arguments"]
+                                  : nlohmann::json::object();
+            std::string ws = body.value("workspace_dir", "");
+            if (ws.empty()) {
+                ws = opts_.default_workspace_dir;
+            }
+            res.set_content(ToolExecutor::execute(tool, args, ws, &monitor_).dump(), "application/json");
+        } catch (...) {
+            res.status = 400;
+            res.set_content(R"({"ok":false,"output":"Invalid JSON body"})", "application/json");
+        }
+    });
+
+    svr.Post("/api/tools/check_code", [this](const httplib::Request& req, httplib::Response& res) {
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            res.set_content(ToolExecutor::execute("check_code", body, "", &monitor_).dump(), "application/json");
+        } catch (...) {
+            res.status = 400;
+            res.set_content(R"({"ok":false,"output":"Invalid JSON body"})", "application/json");
+        }
     });
 
     svr.Get("/api/metrics", [this](const httplib::Request&, httplib::Response& res) {
         auto j = monitor_.sample().to_json();
         j["server"] = managed_status_json();
         res.set_content(j.dump(), "application/json");
+    });
+
+    if (opts_.worker_only) {
+        spdlog::info("Troxl local tool worker listening on http://{}:{} (workspace={})",
+                     opts_.host, opts_.port, opts_.default_workspace_dir.empty() ? "(from client)" : opts_.default_workspace_dir);
+        if (!svr.listen(opts_.host, opts_.port)) {
+            spdlog::error("Failed to bind {}:{}", opts_.host, opts_.port);
+            return 1;
+        }
+        return 0;
+    }
+
+    svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
+        static const std::string kHtml = build_dashboard_html();
+        res.set_content(kHtml, "text/html; charset=utf-8");
     });
 
     svr.Get("/api/stream", [this](const httplib::Request&, httplib::Response& res) {
@@ -427,18 +366,6 @@ int MonitorServer::run() {
 
     svr.Get("/api/profiles", [this](const httplib::Request&, httplib::Response& res) {
         res.set_content(list_profiles_json().dump(), "application/json");
-    });
-
-    svr.Post("/api/tools/check_code", [](const httplib::Request& req, httplib::Response& res) {
-        try {
-            const auto body = nlohmann::json::parse(req.body);
-            const std::string lang = body.value("language", "python");
-            const std::string code = body.value("code", "");
-            res.set_content(run_code_check(lang, code).dump(), "application/json");
-        } catch (...) {
-            res.status = 400;
-            res.set_content(R"({"ok":false,"output":"Invalid JSON body"})", "application/json");
-        }
     });
 
     svr.Get("/api/chat/defaults", [this](const httplib::Request&, httplib::Response& res) {

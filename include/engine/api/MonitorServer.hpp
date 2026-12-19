@@ -15,6 +15,8 @@ struct ServeOptions {
     std::string server_bin = "external/llama.cpp/build/bin/llama-server";
     std::string profiles_dir = "configs/profiles";
     std::string results_dir = "results";
+    bool worker_only = false;
+    std::string default_workspace_dir;
 };
 
 class MonitorServer {

@@ -92,12 +92,14 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
   /* ==================== TAB 1: CHAT SHELL (Left History + Center Chat + Right Settings) ==================== */
   .chat-shell { flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }
 
-  /* Left History Sidebar */
+  /* Left History Sidebar (smooth slide) */
   .chat-sidebar {
     width: 260px; flex-shrink: 0; background: var(--bg-bar); border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; overflow: hidden;
+    overflow: hidden; opacity: 1;
+    transition: width .22s cubic-bezier(.16,1,.3,1), opacity .18s ease, border-color .22s ease;
   }
-  .chat-sidebar.hidden { display: none; }
+  .chat-sidebar.hidden { width: 0; opacity: 0; border-right-color: transparent; pointer-events: none; }
+  .sidebar-inner { width: 260px; min-width: 260px; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
   .sidebar-head {
     padding: 12px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -234,8 +236,22 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
   .tool-lang { color: var(--blue); background: rgba(56,189,248,.12); padding: 1px 6px; border-radius: 4px; font-size: 11px; }
   .tool-badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
   .tool-badge.run { color: var(--amber); background: rgba(245,158,11,.14); }
+  .tool-badge.wait { color: var(--blue); background: rgba(56,189,248,.14); }
   .tool-badge.ok { color: var(--accent-hi); background: var(--accent-bg); }
   .tool-badge.err { color: #fca5a5; background: rgba(239,68,68,.15); }
+  .tool-confirm-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 8px 10px; border-radius: 7px; background: rgba(56,189,248,.07); border: 1px solid rgba(56,189,248,.25);
+  }
+  .tool-confirm-btns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .tool-confirm-btns button {
+    font-family: inherit; font-size: 11.5px; font-weight: 500; padding: 4px 10px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--border-hi); background: var(--card-2); color: var(--text);
+  }
+  .tool-confirm-btns button.allow { background: var(--accent); border-color: var(--accent); color: #041209; font-weight: 600; }
+  .tool-confirm-btns button.allow:hover { background: var(--accent-hi); }
+  .tool-confirm-btns button.deny { border-color: rgba(239,68,68,.4); color: #fca5a5; }
+  .tool-confirm-btns button.deny:hover { background: rgba(239,68,68,.14); }
   .tool-body { border-top: 1px solid var(--border); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
   .tool-pre {
     background: #050609; border: 1px solid var(--border); border-radius: 6px;
@@ -316,12 +332,14 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
   .send-btn.stop { background: var(--red); color: #fff; }
   .send-btn:disabled { opacity: .4; cursor: not-allowed; }
 
-  /* Right Settings Drawer (Strata-inspired, Troxl OLED-black) */
+  /* Right Settings Drawer (smooth slide) */
   .settings-drawer {
     width: 320px; flex-shrink: 0; background: var(--bg-bar); border-left: 1px solid var(--border);
-    display: flex; flex-direction: column; overflow: hidden;
+    overflow: hidden; opacity: 1;
+    transition: width .22s cubic-bezier(.16,1,.3,1), opacity .18s ease, border-color .22s ease;
   }
-  .settings-drawer.hidden { display: none; }
+  .settings-drawer.hidden { width: 0; opacity: 0; border-left-color: transparent; pointer-events: none; }
+  .drawer-inner { width: 320px; min-width: 320px; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
   .drawer-head {
     padding: 13px 16px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between;
@@ -478,14 +496,16 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
 
     <!-- Left Collapsible Saved Chats Sidebar -->
     <aside id="chat_sidebar" class="chat-sidebar hidden">
-      <div class="sidebar-head">
-        <span class="sidebar-title">История чатов</span>
-        <div style="display:flex;align-items:center;gap:4px;">
-          <button class="btn" style="padding:3px 9px;font-size:12px;" onclick="createNewChat()">+ Новый</button>
-          <button class="mini-ico" onclick="updateSetting('showChatsList', false)" title="Свернуть панель">«</button>
+      <div class="sidebar-inner">
+        <div class="sidebar-head">
+          <span class="sidebar-title">История чатов</span>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <button class="btn" style="padding:3px 9px;font-size:12px;" onclick="createNewChat()">+ Новый</button>
+            <button class="mini-ico" onclick="updateSetting('showChatsList', false)" title="Свернуть панель">«</button>
+          </div>
         </div>
+        <div id="sidebar_list" class="sidebar-list"></div>
       </div>
-      <div id="sidebar_list" class="sidebar-list"></div>
     </aside>
 
     <!-- Center Chat Area -->
@@ -550,6 +570,7 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
 
     <!-- Right Unified Chat Settings Drawer -->
     <aside id="settings_drawer" class="settings-drawer hidden">
+      <div class="drawer-inner">
       <div class="drawer-head">
         <h3>Настройки чата</h3>
         <button class="mini-ico" onclick="toggleSettingsDrawer()" title="Свернуть правую панель">»</button>
@@ -593,12 +614,41 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
             </div>
             <label class="sw"><input type="checkbox" id="s_prev_think" onchange="updateSetting('includePrevReasoning', this.checked)"><span class="sw-track"></span></label>
           </div>
+        </div>
+
+        <!-- Инструменты и рабочая папка -->
+        <div class="s-sec">
+          <div class="s-sec-title">Инструменты и рабочая папка</div>
           <div class="s-row">
             <div>
-              <div class="s-lbl">Проверка кода (check_code)</div>
-              <div class="s-hint">Инструмент проверки компиляции</div>
+              <div class="s-lbl">Инструменты агента</div>
+              <div class="s-hint">Код, поиск, URL, ПК, файлы и терминал</div>
             </div>
             <label class="sw"><input type="checkbox" id="s_tools" onchange="updateSetting('toolsEnabled', this.checked)"><span class="sw-track"></span></label>
+          </div>
+          <div class="s-row">
+            <div>
+              <div class="s-lbl">Подтверждать каждый вызов</div>
+              <div class="s-hint">Кнопки Разрешить / Отклонить в чате</div>
+            </div>
+            <label class="sw"><input type="checkbox" id="s_confirm_tools" onchange="updateSetting('confirmTools', this.checked)"><span class="sw-track"></span></label>
+          </div>
+          <div class="s-field">
+            <div class="s-lbl">Где выполнять инструменты</div>
+            <div class="s-seg" id="seg_tool_target">
+              <button data-v="server" onclick="updateSetting('toolTarget','server')">Сервер</button>
+              <button data-v="worker" onclick="updateSetting('toolTarget','worker')">Этот ПК (воркер)</button>
+            </div>
+          </div>
+          <div class="s-field" id="worker_url_wrap" style="display:none;">
+            <div class="s-row"><span class="s-lbl">URL локального воркера</span></div>
+            <input type="text" id="s_worker_url" class="s-input" placeholder="http://127.0.0.1:8091" oninput="updateSetting('workerUrl', this.value.trim())">
+            <div class="s-hint">Запусти на этом ПК: ./build/engine worker --port 8091</div>
+          </div>
+          <div class="s-field">
+            <div class="s-row"><span class="s-lbl">Рабочая папка</span><span class="s-hint">файлы и терминал</span></div>
+            <input type="text" id="s_workspace" class="s-input" placeholder="/путь/к/папке/проекта" oninput="updateSetting('workspaceDir', this.value.trim())">
+            <div class="s-hint">Если пусто — чтение/запись файлов и терминал отключены</div>
           </div>
         </div>
 
@@ -684,6 +734,7 @@ inline constexpr const char* kDashboardHtmlPart1 = R"HTML(<!DOCTYPE html>
           </div>
         </div>
 
+      </div>
       </div>
     </aside>
 
@@ -835,21 +886,154 @@ const UNSUPPORTED_EXPLAIN = {
   heic: "Изображения (.heic) пока не поддерживаются: модель запущена без vision-проектора (mmproj)."
 };
 
-const CODE_TOOL_SCHEMA = [{
-  type: "function",
-  function: {
-    name: "check_code",
-    description: "Check syntax and compilation of code without executing it. Supports javascript, typescript, python, cpp, c, bash, rust, go, json, html. Call this to verify non-trivial code before finalizing your answer.",
-    parameters: {
-      type: "object",
-      properties: {
-        language: { type: "string", enum: ["javascript","typescript","python","cpp","c","bash","rust","go","json","html"] },
-        code: { type: "string" }
-      },
-      required: ["language","code"]
+const AGENT_TOOLS_BASE = [
+  {
+    type: "function",
+    function: {
+      name: "check_code",
+      description: "Check syntax and compilation of code without executing it. Supports python, javascript, typescript, cpp, c, bash, rust, go, json, html.",
+      parameters: {
+        type: "object",
+        properties: {
+          language: { type: "string", enum: ["python","javascript","typescript","cpp","c","bash","rust","go","json","html"] },
+          code: { type: "string" }
+        },
+        required: ["language","code"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_code",
+      description: "Execute a self-contained code snippet in a temporary sandbox directory (10s timeout) and return stdout/stderr. Supports python, javascript, bash, cpp, c.",
+      parameters: {
+        type: "object",
+        properties: {
+          language: { type: "string", enum: ["python","javascript","bash","cpp","c"] },
+          code: { type: "string" }
+        },
+        required: ["language","code"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "web_search",
+      description: "Search the web via DuckDuckGo and return titles, URLs, and snippets.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          max_results: { type: "integer" }
+        },
+        required: ["query"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_url",
+      description: "Fetch an http/https webpage and extract readable plain text.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+          max_chars: { type: "integer" }
+        },
+        required: ["url"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "system_info",
+      description: "Get live CPU, RAM, and GPU telemetry (temperature, VRAM, utilization) from the host executing tools.",
+      parameters: { type: "object", properties: {} }
     }
   }
-}];
+];
+
+const AGENT_TOOLS_WORKSPACE = [
+  {
+    type: "function",
+    function: {
+      name: "list_files",
+      description: "List files and directories inside the configured workspace folder (up to depth 3).",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          max_entries: { type: "integer" }
+        }
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description: "Read numbered lines of a text file inside the configured workspace folder.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          start_line: { type: "integer" },
+          end_line: { type: "integer" }
+        },
+        required: ["path"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "write_file",
+      description: "Create or overwrite a file inside the configured workspace folder.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          content: { type: "string" }
+        },
+        required: ["path","content"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "edit_file",
+      description: "Replace an exact text snippet inside a file in the configured workspace folder.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          target: { type: "string" },
+          replacement: { type: "string" }
+        },
+        required: ["path","target","replacement"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_shell",
+      description: "Execute a shell command inside the configured workspace folder (15s timeout).",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string" }
+        },
+        required: ["command"]
+      }
+    }
+  }
+];
 
 const DEFAULT_SETTINGS = {
   thinkMode: "medium",
@@ -857,6 +1041,10 @@ const DEFAULT_SETTINGS = {
   showThinking: true,
   includePrevReasoning: false,
   toolsEnabled: true,
+  confirmTools: true,
+  toolTarget: "server",
+  workerUrl: "http://127.0.0.1:8091",
+  workspaceDir: "",
   temperature: 0.8,
   topP: 0.95,
   topK: 20,
@@ -878,6 +1066,8 @@ let appState = {
 let draftAttachments = [];
 let activeJobs = {}; // chatId -> { abortCtrl }
 let queuedByChat = {}; // chatId -> [{ text, attachments }]
+let chatApprovedTools = {}; // chatId -> Set(toolName)
+let pendingApprovals = {}; // approvalId -> { resolve }
 let profiles = [];
 let selectedProfile = "";
 let serverState = { running: false, ready: false, moe_cache_mib: 0, context_size: 16384 };
@@ -986,6 +1176,11 @@ function syncSettingsUI() {
   document.getElementById("s_show_think").checked = !!s.showThinking;
   document.getElementById("s_prev_think").checked = !!s.includePrevReasoning;
   document.getElementById("s_tools").checked = !!s.toolsEnabled;
+  document.getElementById("s_confirm_tools").checked = !!s.confirmTools;
+  document.querySelectorAll("#seg_tool_target button").forEach(b => b.classList.toggle("active", b.dataset.v === s.toolTarget));
+  document.getElementById("worker_url_wrap").style.display = s.toolTarget === "worker" ? "flex" : "none";
+  document.getElementById("s_worker_url").value = s.workerUrl || "http://127.0.0.1:8091";
+  document.getElementById("s_workspace").value = s.workspaceDir || "";
 
   document.getElementById("s_temp").value = s.temperature;
   document.getElementById("sv_temp").textContent = Number(s.temperature).toFixed(2);
@@ -1330,19 +1525,30 @@ function renderActiveChat() {
         for (const tc of m.toolCards) {
           const card = document.createElement("details");
           card.className = "tool-card";
-          card.open = tc.status === "err";
-          const bCls = tc.status === "ok" ? "ok" : (tc.status === "err" ? "err" : "run");
-          const bTxt = tc.status === "ok" ? `✓ OK · ${tc.ms || 0}ms` : (tc.status === "err" ? `✗ Ошибка · ${tc.ms || 0}ms` : "Проверка...");
+          card.open = (tc.status === "err" || tc.status === "confirm");
+          const bCls = tc.status === "ok" ? "ok" : (tc.status === "err" ? "err" : (tc.status === "confirm" ? "wait" : "run"));
+          const bTxt = tc.status === "ok" ? `✓ OK · ${tc.ms || 0}ms`
+                     : (tc.status === "err" ? `✗ Ошибка · ${tc.ms || 0}ms`
+                     : (tc.status === "confirm" ? "Ждёт подтверждения" : "Выполнение..."));
+          const confirmHtml = tc.status === "confirm" ? `
+            <div class="tool-confirm-bar">
+              <span style="font-size:11.5px;color:#bae6fd;">Выполнить на: <b>${escHtml(tc.target || "Сервер")}</b></span>
+              <div class="tool-confirm-btns">
+                <button class="allow" onclick="resolveToolApproval('${tc.id}','allow')">Разрешить</button>
+                <button onclick="resolveToolApproval('${tc.id}','always')">Всегда в этом чате</button>
+                <button class="deny" onclick="resolveToolApproval('${tc.id}','deny')">Отклонить</button>
+              </div>
+            </div>` : "";
           card.innerHTML = `
             <summary>
-              <span class="tool-left"><span>${escHtml(tc.name)}</span><span class="tool-lang">${escHtml(tc.lang)}</span></span>
+              <span class="tool-left"><span>${escHtml(tc.name)}</span>${tc.badge ? `<span class="tool-lang">${escHtml(tc.badge)}</span>` : ""}</span>
               <span class="tool-badge ${bCls}">${bTxt}</span>
             </summary>
             <div class="tool-body">
-              <div class="tool-out-label">Код</div>
+              ${confirmHtml}
+              <div class="tool-out-label">Аргументы</div>
               <pre class="tool-pre">${escHtml(tc.code || "")}</pre>
-              <div class="tool-out-label">Результат</div>
-              <pre class="tool-pre">${escHtml(tc.result || "...")}</pre>
+              ${tc.status !== "confirm" ? `<div class="tool-out-label">Результат</div><pre class="tool-pre">${escHtml(tc.result || "...")}</pre>` : ""}
             </div>`;
           wrap.appendChild(card);
         }
@@ -1560,7 +1766,10 @@ function buildMessagesForApi(chat) {
   const out = [];
   let sys = (s.systemPrompt || "").trim();
   if (s.toolsEnabled) {
-    const toolHint = "You have access to the check_code tool. Whenever you write non-trivial code, call check_code to verify syntax and compilation before finalizing your answer.";
+    const hasWs = !!(s.workspaceDir && s.workspaceDir.trim());
+    const toolHint = hasWs
+      ? `You have access to agent tools: check_code, run_code, web_search, fetch_url, system_info, and workspace tools (list_files, read_file, write_file, edit_file, run_shell) inside workspace "${s.workspaceDir.trim()}". Use them when helpful.`
+      : "You have access to agent tools: check_code, run_code, web_search, fetch_url, system_info. Use them when helpful to verify code, run calculations, or look up facts.";
     sys = sys ? (sys + "\n\n" + toolHint) : toolHint;
   }
   if (sys) out.push({ role: "system", content: sys });
@@ -1580,11 +1789,61 @@ function buildMessagesForApi(chat) {
   return out;
 }
 
-async function runCodeCheckTool(args) {
-  const r = await fetch("/api/tools/check_code", {
+function resolveToolApproval(approvalId, decision) {
+  const entry = pendingApprovals[approvalId];
+  if (!entry) return;
+  delete pendingApprovals[approvalId];
+  entry.resolve(decision);
+}
+
+function waitForToolApproval(approvalId, signal) {
+  return new Promise(resolve => {
+    pendingApprovals[approvalId] = { resolve };
+    if (signal) {
+      signal.addEventListener("abort", () => {
+        if (pendingApprovals[approvalId]) {
+          delete pendingApprovals[approvalId];
+          resolve("abort");
+        }
+      }, { once: true });
+    }
+  });
+}
+
+function formatToolArgsPreview(name, args) {
+  if (!args || typeof args !== "object") return "";
+  if (name === "check_code" || name === "run_code") return args.code || "";
+  if (name === "run_shell") return "$ " + (args.command || "");
+  if (name === "web_search") return args.query || "";
+  if (name === "fetch_url") return args.url || "";
+  if (name === "read_file" || name === "list_files") return JSON.stringify(args, null, 2);
+  if (name === "write_file") return `path: ${args.path}\n\n${(args.content || "").slice(0, 1200)}`;
+  if (name === "edit_file") return `path: ${args.path}\n--- target ---\n${args.target || ""}\n+++ replacement +++\n${args.replacement || ""}`;
+  return JSON.stringify(args, null, 2);
+}
+
+function formatToolBadge(name, args) {
+  if (!args) return "";
+  if (args.language) return args.language;
+  if (args.path) return args.path;
+  if (name === "run_shell") return "shell";
+  if (name === "web_search") return "web";
+  if (name === "fetch_url") return "http";
+  if (name === "system_info") return "host";
+  return "";
+}
+
+async function executeAgentTool(name, args) {
+  const s = appState.settings;
+  const baseUrl = (s.toolTarget === "worker" && s.workerUrl) ? s.workerUrl.replace(/\/+$/, "") : "";
+  const r = await fetch(baseUrl + "/api/tools/execute", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ language: args.language || "python", code: args.code || "" })
+    body: JSON.stringify({
+      tool: name,
+      arguments: args || {},
+      workspace_dir: (s.workspaceDir || "").trim()
+    })
   });
   return await r.json();
 }
@@ -1609,7 +1868,9 @@ async function runGenerationForChat(chatId) {
   const apiMessages = buildMessagesForApi(chat);
 
   try {
-    for (let round = 0; round < 6; round++) {
+    for (let round = 0; round < 10; round++) {
+      const hasWs = !!(s.workspaceDir && s.workspaceDir.trim());
+      const activeToolSchemas = hasWs ? [...AGENT_TOOLS_BASE, ...AGENT_TOOLS_WORKSPACE] : AGENT_TOOLS_BASE;
       const payload = {
         model: "local-model",
         messages: apiMessages,
@@ -1634,7 +1895,7 @@ async function runGenerationForChat(chatId) {
         payload.seed = parseInt(s.seed, 10);
       }
       if (s.toolsEnabled) {
-        payload.tools = CODE_TOOL_SCHEMA;
+        payload.tools = activeToolSchemas;
         payload.tool_choice = "auto";
       }
 
@@ -1739,13 +2000,55 @@ async function runGenerationForChat(chatId) {
         totalToolCalls++;
         let parsedArgs = {};
         try { parsedArgs = JSON.parse(tc.function.arguments || "{}"); } catch {}
-        const cardState = { name: tc.function.name, lang: parsedArgs.language || "code", code: parsedArgs.code || "", status: "run", ms: 0, result: "Запуск проверки..." };
+        const approvalId = uid();
+        const targetLbl = (s.toolTarget === "worker") ? `Этот ПК (${s.workerUrl || "127.0.0.1:8091"})` : "Сервер";
+        const autoApproved = !s.confirmTools || (chatApprovedTools[chatId] && chatApprovedTools[chatId].has(tc.function.name));
+
+        const cardState = {
+          id: approvalId,
+          name: tc.function.name,
+          badge: formatToolBadge(tc.function.name, parsedArgs),
+          target: targetLbl,
+          code: formatToolArgsPreview(tc.function.name, parsedArgs),
+          status: autoApproved ? "run" : "confirm",
+          ms: 0,
+          result: autoApproved ? "Выполнение..." : ""
+        };
         assistantMsg.toolCards.push(cardState);
         repaintIfActive(true);
 
+        if (!autoApproved) {
+          const decision = await waitForToolApproval(approvalId, ctrl.signal);
+          if (decision === "abort") {
+            cardState.status = "err";
+            cardState.result = "Остановлено пользователем";
+            repaintIfActive(true);
+            throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+          }
+          if (decision === "deny") {
+            cardState.status = "err";
+            cardState.result = "Отклонено пользователем";
+            repaintIfActive(true);
+            apiMessages.push({
+              role: "tool",
+              tool_call_id: tc.id,
+              name: tc.function.name,
+              content: JSON.stringify({ ok: false, error: "User declined tool execution" })
+            });
+            continue;
+          }
+          if (decision === "always") {
+            if (!chatApprovedTools[chatId]) chatApprovedTools[chatId] = new Set();
+            chatApprovedTools[chatId].add(tc.function.name);
+          }
+          cardState.status = "run";
+          cardState.result = "Выполнение...";
+          repaintIfActive(true);
+        }
+
         let toolRes;
-        try { toolRes = await runCodeCheckTool(parsedArgs); }
-        catch (err) { toolRes = { ok: false, output: String(err), duration_ms: 0 }; }
+        try { toolRes = await executeAgentTool(tc.function.name, parsedArgs); }
+        catch (err) { toolRes = { ok: false, output: "Ошибка подключения к исполнителю инструментов: " + String(err), duration_ms: 0 }; }
 
         cardState.status = toolRes.ok ? "ok" : "err";
         cardState.ms = toolRes.duration_ms || 0;

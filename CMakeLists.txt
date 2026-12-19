@@ -62,6 +62,7 @@ set(ENGINE_CORE_SOURCES
     src/optimizer/AutoTuner.cpp
     src/runner/BenchRunner.cpp
     src/monitor/SystemMonitor.cpp
+    src/api/ToolExecutor.cpp
     src/api/MonitorServer.cpp
 )
 
@@ -102,4 +103,8 @@ if(ENGINE_BUILD_TESTS)
     add_executable(test_monitor tests/test_monitor.cpp)
     target_link_libraries(test_monitor PRIVATE engine_core)
     add_test(NAME monitor_test COMMAND test_monitor)
+
+    add_executable(test_tools tests/test_tools.cpp)
+    target_link_libraries(test_tools PRIVATE engine_core)
+    add_test(NAME tools_test COMMAND test_tools)
 endif()

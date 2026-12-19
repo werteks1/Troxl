@@ -389,6 +389,16 @@ int main(int argc, char** argv) {
     serve_sub->add_option("--llama-port", serve_opts.llama_port, "Managed llama-server port (default: 8081)");
     serve_sub->add_option("--server-bin", serve_opts.server_bin, "Path to llama-server binary");
     serve_sub->add_option("--profiles-dir", serve_opts.profiles_dir, "Profiles directory (default: configs/profiles)");
+    serve_sub->add_option("--workspace", serve_opts.default_workspace_dir, "Default workspace directory for agent tools");
+
+    engine::api::ServeOptions worker_opts;
+    worker_opts.host = "127.0.0.1";
+    worker_opts.port = 8091;
+    worker_opts.worker_only = true;
+    auto* worker_sub = app.add_subcommand("worker", "Start local tool worker so a remote Troxl UI can safely access a workspace folder on this PC");
+    worker_sub->add_option("--host", worker_opts.host, "Bind address (default: 127.0.0.1)");
+    worker_sub->add_option("--port", worker_opts.port, "Worker HTTP port (default: 8091)");
+    worker_sub->add_option("--workspace", worker_opts.default_workspace_dir, "Default workspace directory on this machine");
 
     CLI11_PARSE(app, argc, argv);
 
@@ -401,6 +411,10 @@ int main(int argc, char** argv) {
     if (*serve_sub) {
         engine::api::MonitorServer server(serve_opts);
         return server.run();
+    }
+    if (*worker_sub) {
+        engine::api::MonitorServer worker(worker_opts);
+        return worker.run();
     }
     return 0;
 }
