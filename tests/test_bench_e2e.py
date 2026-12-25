@@ -184,6 +184,12 @@ class BenchE2ETests(unittest.TestCase):
         self.assertIn("CODE=ORION-8421-GAMMA", p_cal)
         self.assertTrue(p_cal.endswith("What is CODE?"))
 
+    def test_evaluate_qa_answer(self):
+        self.assertTrue(bench.evaluate_qa_answer("The answer is [1, 9].", "[1, 9]", False))
+        self.assertFalse(bench.evaluate_qa_answer("The answer is [1, 4].", "[1, 9]", False))
+        self.assertTrue(bench.evaluate_qa_answer("FALSE", "false", True))
+        self.assertEqual(len(bench.QA_CHECK_SUITE), 4)
+
     def test_wall_clock_timeout_with_sse_keepalives(self):
         stop_evt = threading.Event()
 

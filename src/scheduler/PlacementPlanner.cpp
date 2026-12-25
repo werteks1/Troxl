@@ -494,13 +494,18 @@ PlanResult PlacementPlanner::plan(
                                             double cpu_share,
                                             std::uint32_t ubatch_size,
                                             bool use_fit_flag,
-                                            bool enable_mtp) {
+                                            bool enable_mtp,
+                                            std::uint32_t batch_size = 4096,
+                                            const std::string& dtk = "",
+                                            const std::string& dtv = "") {
             memory::MemoryRequest req;
             req.context_size = context_size;
             req.ubatch_size = ubatch_size;
-            req.batch_size = 4096;
+            req.batch_size = batch_size;
             req.cache_type_k = tk;
             req.cache_type_v = tv;
+            req.draft_cache_type_k = dtk;
+            req.draft_cache_type_v = dtv;
             req.enable_mtp = enable_mtp;
             req.use_moe_cache = true;
             req.vram_reserve_bytes = explicit_reserve_bytes;
@@ -513,7 +518,7 @@ PlanResult PlacementPlanner::plan(
             cfg.cpu_moe_all = true;
             cfg.context_size = context_size;
             cfg.ubatch_size = ubatch_size;
-            cfg.batch_size = 4096;
+            cfg.batch_size = batch_size;
             cfg.cache_type_k = tk;
             cfg.cache_type_v = tv;
             cfg.flash_attn = true;
@@ -528,6 +533,8 @@ PlanResult PlacementPlanner::plan(
             if (enable_mtp && meta.has_mtp) {
                 cfg.spec_type = "draft-mtp";
                 cfg.spec_draft_n_max = 2;
+                cfg.draft_cache_type_k = dtk;
+                cfg.draft_cache_type_v = dtv;
             }
             apply_cpu_affinity(cfg, cpu, /*leave_host_core=*/true);
             tag_single_gpu(cfg, primary_gpu);
@@ -549,15 +556,21 @@ PlanResult PlacementPlanner::plan(
             (single_q8_rejected || single_q8_cache < 1024ULL * kMiB);
 
         if (need_kv_quant) {
+            const bool is_256k = (context_size >= 262144);
+            const std::string q4_dtk = (is_256k && meta.has_mtp) ? "q4_0" : "";
+            const std::string q4_dtv = (is_256k && meta.has_mtp) ? "q4_0" : "";
             auto c_q4v = make_moe_cache_candidate(
                 "moe_cache_kv_q8_q4", "q8_0", "q4_0", 0.95, 512, /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp);
             auto c_q4kv = make_moe_cache_candidate(
-                "moe_cache_kv_q4_q4", "q4_0", "q4_0", 0.95, (context_size >= 262144 ? 128U : 512U),
-                /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp);
+                "moe_cache_kv_q4_q4", "q4_0", "q4_0", 0.95, 512U,
+                /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp,
+                /*batch_size=*/is_256k ? 1024U : 4096U, q4_dtk, q4_dtv);
             if (goal == "long-context") {
-                ordered.push_back(std::move(c_q4v));
-                if (context_size >= 262144) {
+                if (is_256k) {
                     ordered.push_back(std::move(c_q4kv));
+                    ordered.push_back(std::move(c_q4v));
+                } else {
+                    ordered.push_back(std::move(c_q4v));
                 }
                 ordered.push_back(std::move(c1));
                 ordered.push_back(std::move(c2));
@@ -565,7 +578,7 @@ PlanResult PlacementPlanner::plan(
                 ordered.push_back(std::move(c1));
                 ordered.push_back(std::move(c2));
                 ordered.push_back(std::move(c_q4v));
-                if (context_size >= 262144) {
+                if (is_256k) {
                     ordered.push_back(std::move(c_q4kv));
                 }
             }

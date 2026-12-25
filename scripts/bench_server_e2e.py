@@ -69,6 +69,44 @@ _MODEL_ERROR_PATTERNS = (
 )
 
 
+QA_CHECK_SUITE = [
+    {
+        "name": "qa_retrieval",
+        "prompt": "Read this record carefully and reply only with the exact code: [NODE-77 | LATENCY=18.4ms | CODE=SIGMA-4902-KILO]. What is CODE?",
+        "expected": "SIGMA-4902-KILO",
+        "max_tokens": 512,
+        "case_insensitive": False,
+    },
+    {
+        "name": "qa_arithmetic",
+        "prompt": "Compute (137 * 24) - 891. Reply with the final integer only.",
+        "expected": "2397",
+        "max_tokens": 1024,
+        "case_insensitive": False,
+    },
+    {
+        "name": "qa_logic",
+        "prompt": "If A implies B, B implies C, and C is false, what must be the truth value of A? Reply with one word: true or false.",
+        "expected": "false",
+        "max_tokens": 512,
+        "case_insensitive": True,
+    },
+    {
+        "name": "qa_python",
+        "prompt": "In Python 3, what exact list is returned by [x*x for x in range(5) if x % 2 == 1]? Reply with the exact list literal only.",
+        "expected": "[1, 9]",
+        "max_tokens": 512,
+        "case_insensitive": False,
+    },
+]
+
+
+def evaluate_qa_answer(full_text: str, expected: str, case_insensitive: bool = False) -> bool:
+    if case_insensitive:
+        return expected.lower() in full_text.lower()
+    return expected in full_text
+
+
 def build_long_prompt_7k() -> str:
     topics = [
         "PCIe Gen3 x16 versus x1 riser transfer latency for sparse MoE expert activations",
@@ -706,7 +744,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8081, help="Server port (default: 8081)")
     parser.add_argument(
         "--mode",
-        choices=["full", "quick", "needle16k", "protocol", "probe_memory"],
+        choices=["full", "quick", "needle16k", "protocol", "probe_memory", "qa_check"],
         default="full",
         help="Benchmark suite mode",
     )
@@ -978,6 +1016,29 @@ def main() -> int:
                     timeout_s=args.request_timeout,
                 )
             )
+        if file_prompt is None and args.mode == "qa_check":
+            qa_passed = 0
+            for item in QA_CHECK_SUITE:
+                r = run_chat_request(
+                    args.port,
+                    item["name"],
+                    item["prompt"],
+                    max_tokens=item["max_tokens"],
+                    temperature=0.0,
+                    seed=args.seed,
+                    cache_prompt=False,
+                    needle_expected=item["expected"],
+                    timeout_s=args.request_timeout,
+                )
+                r["expected"] = item["expected"]
+                text_to_check = r.get("full_answer", r.get("preview", ""))
+                ok = evaluate_qa_answer(text_to_check, item["expected"], item["case_insensitive"])
+                r["qa_passed"] = ok
+                r["needle_found"] = ok
+                if ok:
+                    qa_passed += 1
+                result["runs"].append(r)
+            result["qa_summary"] = {"passed": qa_passed, "total": len(QA_CHECK_SUITE)}
 
         result["vram_after_runs"] = query_vram_mib()
         result["status"] = "ok"

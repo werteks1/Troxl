@@ -112,15 +112,21 @@ int main() {
     EXPECT_TRUE(has_arg(args, "1-5"));
 
     // At 256K with head_dim=384 and f16 MTP draft KV, both q8_0/q8_0 and q8_0/q4_0 (ub=512)
-    // exceed 7613 MiB and must be rejected explicitly, while q4_0/q4_0 (ub=128) fits.
+    // exceed 7613 MiB and must be rejected explicitly, while q4_0/q4_0 (ub=512, b=1024, draft q4_0) fits.
     const auto plan_256k =
         engine::scheduler::PlacementPlanner::plan(meta, {gpu}, cpu, 262144, "long-context");
     const auto& cands_256k = plan_256k.candidates;
     EXPECT_TRUE(cands_256k.size() >= 1);
     EXPECT_EQ(cands_256k[0].cache_type_k, "q4_0");
     EXPECT_EQ(cands_256k[0].cache_type_v, "q4_0");
-    EXPECT_EQ(cands_256k[0].ubatch_size, 128U);
+    EXPECT_EQ(cands_256k[0].draft_cache_type_k, "q4_0");
+    EXPECT_EQ(cands_256k[0].draft_cache_type_v, "q4_0");
+    EXPECT_EQ(cands_256k[0].ubatch_size, 512U);
+    EXPECT_EQ(cands_256k[0].batch_size, 1024U);
     EXPECT_EQ(cands_256k[0].spec_type, "draft-mtp");
+    const auto args_256k = cands_256k[0].to_llama_server_args();
+    EXPECT_TRUE(has_arg(args_256k, "-ctkd"));
+    EXPECT_TRUE(has_arg(args_256k, "-ctvd"));
     EXPECT_TRUE(cands_256k[0].estimated_memory.max_moe_cache_bytes > 512ULL * kMiB);
     EXPECT_TRUE(!plan_256k.rejected.empty());
     bool q8_rejected = false;
