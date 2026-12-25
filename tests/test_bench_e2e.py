@@ -184,6 +184,88 @@ class BenchE2ETests(unittest.TestCase):
         self.assertIn("CODE=ORION-8421-GAMMA", p_cal)
         self.assertTrue(p_cal.endswith("What is CODE?"))
 
+        p_tri = bench.build_protocol_prompt(
+            2048,
+            run_tag="tri",
+            calibration_fact="[FACT_START] A1",
+            mid_fact="[FACT_MID] B2",
+            end_fact="[FACT_END] C3",
+            question_override="List all three.",
+        )
+        i_s = p_tri.find("[FACT_START] A1")
+        i_m = p_tri.find("[FACT_MID] B2")
+        i_e = p_tri.find("[FACT_END] C3")
+        i_q = p_tri.find("List all three.")
+        self.assertTrue(0 <= i_s < i_m < i_e < i_q)
+
+    def test_parse_prefill_progress_and_truncation(self):
+        sample_log = (
+            "0.30.219.159 I slot print_timing: id  0 | task 0 | prompt processing, "
+            "n_tokens =   1037, progress = 0.09, t =   3.15 s / 329.40 tokens per second\n"
+            "0.59.574.854 I slot print_timing: id  0 | task 0 | prompt processing, "
+            "n_tokens =  11538, progress = 0.96, t =  32.56 s / 354.37 tokens per second\n"
+            "1.06.854.012 I slot      release: id  0 | task 0 | stop processing: n_tokens = 12309, truncated = 0\n"
+        )
+        prog = bench.parse_prefill_progress(sample_log)
+        self.assertEqual(len(prog), 2)
+        self.assertEqual(prog[0], {"n_tokens": 1037, "progress": 0.09, "t_s": 3.15, "tok_s": 329.40})
+        self.assertEqual(prog[-1]["n_tokens"], 11538)
+        parsed = bench.parse_placement_from_log(sample_log)
+        self.assertEqual(parsed["last_processed_tokens"], 11538)
+        self.assertFalse(parsed["truncation_detected"])
+
+        empty = bench.parse_placement_from_log("no progress")
+        self.assertEqual(empty["prefill_progress"], [])
+        self.assertIsNone(empty["last_processed_tokens"])
+        self.assertFalse(empty["truncation_detected"])
+
+        self.assertTrue(bench.detect_truncation_from_log("stop processing: n_tokens = 100, truncated = 1"))
+        self.assertTrue(bench.detect_truncation_from_log("warning: context shift triggered"))
+
+    def test_finish_reason_and_multi_expected_answers(self):
+        class MockSSEHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunks = [
+                    {"choices": [{"delta": {"content": "Codes: ORION-8421-GAMMA, VEGA-3195-DELTA"}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"content": ""}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 8}, "timings": {"prompt_per_second": 100.0, "predicted_per_second": 40.0, "cache_n": 0}},
+                ]
+                for c in chunks:
+                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockSSEHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            res = bench.run_chat_request(
+                port,
+                "multi_expect",
+                "hi",
+                max_tokens=32,
+                expected_answers=["ORION-8421-GAMMA", "VEGA-3195-DELTA", "SIRIUS-6042-SIGMA"],
+            )
+            self.assertEqual(res["finish_reason"], "stop")
+            self.assertEqual(
+                res["expected_answers_found"],
+                {"ORION-8421-GAMMA": True, "VEGA-3195-DELTA": True, "SIRIUS-6042-SIGMA": False},
+            )
+            self.assertFalse(res["all_expected_found"])
+            self.assertFalse(res["needle_found"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_evaluate_qa_answer(self):
         self.assertTrue(bench.evaluate_qa_answer("The answer is [1, 9].", "[1, 9]", False))
         self.assertFalse(bench.evaluate_qa_answer("The answer is [1, 4].", "[1, 9]", False))

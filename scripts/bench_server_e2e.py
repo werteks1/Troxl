@@ -165,12 +165,16 @@ def build_protocol_prompt(
     run_tag: str = "",
     calibration_fact: str = "",
     question_override: str = "",
+    mid_fact: str = "",
+    end_fact: str = "",
 ) -> str:
     """Deterministic prompt generator targeting an approximate input token budget."""
     short_tag = hashlib.sha1(run_tag.encode("utf-8")).hexdigest()[:8] if run_tag else ""
     header = f"[R:{short_tag}] " if short_tag else ""
     if calibration_fact:
         header += f"{calibration_fact.strip()}\n\n"
+    mid_block = f"{mid_fact.strip()}\n" if mid_fact else ""
+    end_block = f"\n{end_fact.strip()}\n" if end_fact else ""
     question = (
         f"\n\n{question_override.strip()}"
         if question_override
@@ -186,23 +190,32 @@ def build_protocol_prompt(
     )
     # Calibrated on Qwen4 BPE tokenizer: ~5.2 chars/token for the fixed technical vocabulary above.
     target_chars = max(256, int(target_tokens * 5.2))
-    header_len = len(header) + len(question)
-    body_budget = max(128, target_chars - header_len)
+    fixed_len = len(header) + len(mid_block) + len(end_block) + len(question)
+    body_budget = max(128, target_chars - fixed_len)
+    mid_target = body_budget // 2
 
     chunk_list = []
     current_len = 0
     idx = 0
+    mid_inserted = not bool(mid_block)
     while current_len < body_budget:
+        if not mid_inserted and current_len >= mid_target:
+            chunk_list.append(mid_block)
+            mid_inserted = True
         line = f"row {idx}: {unit_phrases}\n"
         chunk_list.append(line)
         current_len += len(line)
         idx += 1
     body = "".join(chunk_list)
-    if len(body) > body_budget:
-        # Trim on a whitespace boundary to avoid partial garbage tokens.
-        cut = body.rfind(" ", 0, body_budget)
-        body = body[: cut if cut > 0 else body_budget]
-    return header + body + question
+    if len(body) > body_budget + len(mid_block):
+        # Trim on a whitespace boundary while keeping mid_block intact if already inserted.
+        max_len = body_budget + (len(mid_block) if mid_inserted else 0)
+        cut = body.rfind(" ", 0, max_len)
+        if cut > 0 and (not mid_block or mid_block in body[:cut]):
+            body = body[:cut]
+    if mid_block and not mid_inserted:
+        body = body + "\n" + mid_block
+    return header + body + end_block + question
 
 
 def check_port_in_use(host: str, port: int) -> bool:
@@ -299,8 +312,44 @@ def parse_fit_breakdown_from_log(log_text: str) -> dict:
     }
 
 
+def parse_prefill_progress(log_text: str) -> list[dict]:
+    """Parse llama-server prompt processing progress lines."""
+    entries = []
+    pattern = re.compile(
+        r"prompt processing,\s*n_tokens\s*=\s*(\d+),\s*progress\s*=\s*([0-9.]+),\s*t\s*=\s*([0-9.]+)\s*s\s*/\s*([0-9.]+)\s*tokens per second",
+        flags=re.IGNORECASE,
+    )
+    for m in pattern.finditer(log_text or ""):
+        entries.append(
+            {
+                "n_tokens": int(m.group(1)),
+                "progress": float(m.group(2)),
+                "t_s": float(m.group(3)),
+                "tok_s": float(m.group(4)),
+            }
+        )
+    return entries
+
+
+def detect_truncation_from_log(log_text: str) -> bool:
+    """Detect prompt truncation or context-shift events in llama-server logs."""
+    txt = log_text or ""
+    if re.search(r"truncated\s*=\s*[1-9]\d*", txt, flags=re.IGNORECASE):
+        return True
+    low = txt.lower()
+    return any(
+        pat in low
+        for pat in (
+            "prompt is truncated",
+            "context shift",
+            "truncating prompt",
+            "exceeds the available context",
+        )
+    )
+
+
 def parse_placement_from_log(log_text: str) -> dict:
-    """Extract GPU layer offload, active CUDA devices, and MoE cache allocations from llama-server log."""
+    """Extract GPU layer offload, active CUDA devices, MoE cache allocations, and prefill progress."""
     offload_lines = re.findall(r"(offloaded\s+\d+/\d+\s+layers[^\n]*)", log_text, flags=re.IGNORECASE)
     cuda_devices = sorted(set(re.findall(r"\b(CUDA\d+)\b", log_text)))
     moe_cache_lines = [
@@ -318,6 +367,7 @@ def parse_placement_from_log(log_text: str) -> dict:
         for ln in log_text.splitlines()
         if re.search(r"compute buffer size", ln, flags=re.IGNORECASE)
     ][:10]
+    prefill_progress = parse_prefill_progress(log_text)
     return {
         "offloaded_layers": offload_lines[-1] if offload_lines else "",
         "active_cuda_devices": cuda_devices,
@@ -325,6 +375,9 @@ def parse_placement_from_log(log_text: str) -> dict:
         "kv_buffer_lines": kv_lines,
         "compute_buffer_lines": compute_lines,
         "fit_breakdown": parse_fit_breakdown_from_log(log_text),
+        "prefill_progress": prefill_progress,
+        "last_processed_tokens": prefill_progress[-1]["n_tokens"] if prefill_progress else None,
+        "truncation_detected": detect_truncation_from_log(log_text),
     }
 
 
@@ -597,6 +650,7 @@ def run_chat_request(
     seed: int | None = None,
     cache_prompt: bool | None = None,
     needle_expected: str | None = None,
+    expected_answers: list[str] | None = None,
     timeout_s: int = 300,
 ) -> dict:
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
@@ -628,6 +682,7 @@ def run_chat_request(
     full_text_parts = []
     usage = None
     timings = None
+    finish_reason = None
 
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         raw_sock = None
@@ -663,6 +718,8 @@ def run_chat_request(
                 raise RuntimeError(f"Server error in stream: {obj['error']}")
             choices = obj.get("choices") or []
             if choices:
+                if choices[0].get("finish_reason") is not None:
+                    finish_reason = choices[0]["finish_reason"]
                 delta = choices[0].get("delta") or {}
                 piece = delta.get("content") or delta.get("reasoning_content") or ""
                 if piece:
@@ -689,6 +746,7 @@ def run_chat_request(
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
         "cache_n": cache_n,
+        "finish_reason": finish_reason,
         "stream_chunks": chunks,
         "ttft_ms": ttft_ms,
         "total_time_s": round(t_end - t0, 3),
@@ -699,15 +757,21 @@ def run_chat_request(
         "usage": usage,
         "preview": full_text[:260].replace("\n", " "),
     }
-    if needle_expected is not None:
-        res["needle_expected"] = needle_expected
-        res["needle_found"] = needle_expected in full_text
+    check_list = list(expected_answers) if expected_answers else []
+    if needle_expected is not None and needle_expected not in check_list:
+        check_list.insert(0, needle_expected)
+    if check_list:
+        found_map = {ans: (ans in full_text) for ans in check_list}
+        res["expected_answers_found"] = found_map
+        res["all_expected_found"] = all(found_map.values())
+        res["needle_expected"] = check_list[0] if len(check_list) == 1 else check_list
+        res["needle_found"] = res["all_expected_found"]
         res["full_answer"] = full_text
 
     print(
-        f"[{name}] prompt={prompt_toks} cache_n={cache_n} comp={comp_toks} TTFT={ttft_ms}ms "
+        f"[{name}] prompt={prompt_toks} cache_n={cache_n} comp={comp_toks} finish={finish_reason} TTFT={ttft_ms}ms "
         f"pp={server_pp} tok/s tg_srv={server_tg} tg_cli={decode_ts} tok/s total={res['total_time_s']}s"
-        + (f" needle={res['needle_found']}" if needle_expected is not None else ""),
+        + (f" expected={res['expected_answers_found']}" if check_list else ""),
         flush=True,
     )
     return res
@@ -757,8 +821,15 @@ def main() -> int:
     parser.add_argument("--custom-input-tokens", type=int, default=0, help="Override protocol target input token count")
     parser.add_argument("--output-tokens", type=int, default=0, help="Override protocol output token count")
     parser.add_argument("--calibration-fact", default="", help="Optional control fact placed at start of prompt")
+    parser.add_argument("--mid-fact", default="", help="Optional control fact placed in middle of prompt")
+    parser.add_argument("--end-fact", default="", help="Optional control fact placed near end of prompt")
     parser.add_argument("--question", default="", help="Optional custom trailing question for protocol prompt")
-    parser.add_argument("--expect-answer", default="", help="Substring expected in model answer (checked when set)")
+    parser.add_argument(
+        "--expect-answer",
+        action="append",
+        default=[],
+        help="Substring expected in model answer (repeatable)",
+    )
     parser.add_argument(
         "--extra-env",
         action="append",
@@ -923,7 +994,7 @@ def main() -> int:
             result["measured_runs"] = []
             result["seed"] = args.seed
             result["disable_prefix_reuse"] = args.disable_prefix_reuse
-            expected = args.expect_answer if args.expect_answer else None
+            expected_list = [x for x in args.expect_answer if x]
 
             for w in range(args.warmup):
                 tag = f"cold_w{w+1}_{args.tag}" if args.disable_prefix_reuse else ""
@@ -932,6 +1003,8 @@ def main() -> int:
                     run_tag=tag,
                     calibration_fact=args.calibration_fact,
                     question_override=args.question,
+                    mid_fact=args.mid_fact,
+                    end_fact=args.end_fact,
                 )
                 r = run_chat_request(
                     args.port,
@@ -941,7 +1014,7 @@ def main() -> int:
                     temperature=0.0,
                     seed=args.seed,
                     cache_prompt=False if args.disable_prefix_reuse else None,
-                    needle_expected=expected,
+                    expected_answers=expected_list or None,
                     timeout_s=args.request_timeout,
                 )
                 r["phase"] = "warmup_cold" if w == 0 else "warmup"
@@ -955,6 +1028,8 @@ def main() -> int:
                     run_tag=tag,
                     calibration_fact=args.calibration_fact,
                     question_override=args.question,
+                    mid_fact=args.mid_fact,
+                    end_fact=args.end_fact,
                 )
                 r = run_chat_request(
                     args.port,
@@ -964,7 +1039,7 @@ def main() -> int:
                     temperature=0.0,
                     seed=args.seed,
                     cache_prompt=False if args.disable_prefix_reuse else None,
-                    needle_expected=expected,
+                    expected_answers=expected_list or None,
                     timeout_s=args.request_timeout,
                 )
                 r["phase"] = "measured"
