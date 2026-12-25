@@ -178,6 +178,12 @@ TuneMetrics run_e2e_candidate(const std::string& model_path,
             if (s.contains("decode_tok_s_median") && s["decode_tok_s_median"].is_number()) {
                 m.warm_decode_tok_s = s["decode_tok_s_median"].get<double>();
             }
+            if (s.contains("decode_tok_s_min") && s["decode_tok_s_min"].is_number()) {
+                m.decode_tok_s_min = s["decode_tok_s_min"].get<double>();
+            }
+            if (s.contains("decode_tok_s_max") && s["decode_tok_s_max"].is_number()) {
+                m.decode_tok_s_max = s["decode_tok_s_max"].get<double>();
+            }
             if (s.contains("prefill_tok_s_median") && s["prefill_tok_s_median"].is_number()) {
                 m.prompt_tok_s = s["prefill_tok_s_median"].get<double>();
             }
@@ -185,9 +191,30 @@ TuneMetrics run_e2e_candidate(const std::string& model_path,
                 m.ttft_ms = s["ttft_ms_median"].get<double>();
                 m.has_ttft = true;
             }
+            if (s.contains("ttft_ms_min") && s["ttft_ms_min"].is_number()) {
+                m.ttft_ms_min = s["ttft_ms_min"].get<double>();
+            }
+            if (s.contains("ttft_ms_max") && s["ttft_ms_max"].is_number()) {
+                m.ttft_ms_max = s["ttft_ms_max"].get<double>();
+            }
             if (s.contains("total_time_s_median") && s["total_time_s_median"].is_number()) {
                 m.total_time_s = s["total_time_s_median"].get<double>();
                 m.has_total_time = true;
+            }
+            if (s.contains("total_time_s_min") && s["total_time_s_min"].is_number()) {
+                m.total_time_s_min = s["total_time_s_min"].get<double>();
+            }
+            if (s.contains("total_time_s_max") && s["total_time_s_max"].is_number()) {
+                m.total_time_s_max = s["total_time_s_max"].get<double>();
+            }
+        }
+        if (j.contains("qa_summary") && j["qa_summary"].is_object()) {
+            const auto& qs = j["qa_summary"];
+            const int total = qs.value("total", 0);
+            const int passed = qs.value("passed", 0);
+            if (total > 0) {
+                m.qa_checked = true;
+                m.qa_passed = (passed == total);
             }
         }
 
@@ -203,6 +230,9 @@ TuneMetrics run_e2e_candidate(const std::string& model_path,
                 double pp = 0.0;
                 if (r.contains("server_prompt_tok_s") && r["server_prompt_tok_s"].is_number()) {
                     pp = r["server_prompt_tok_s"].get<double>();
+                }
+                if (r.contains("prompt_tokens") && r["prompt_tokens"].is_number_unsigned()) {
+                    m.measured_input_tokens = std::max(m.measured_input_tokens, r["prompt_tokens"].get<std::uint64_t>());
                 }
                 if (rname.find("run1") != std::string::npos || rname.find("warmup_1") != std::string::npos) {
                     m.cold_decode_tok_s = tg;
@@ -277,7 +307,17 @@ std::string write_attempt_journal(const TuneReport& report, const TuneOptions& o
             {"cold_decode_tok_s", a.metrics.cold_decode_tok_s},
             {"prompt_tok_s", a.metrics.prompt_tok_s},
             {"ttft_ms", a.metrics.has_ttft ? nlohmann::json(a.metrics.ttft_ms) : nlohmann::json(nullptr)},
+            {"ttft_ms_min", a.metrics.ttft_ms_max > 0.0 ? nlohmann::json(a.metrics.ttft_ms_min) : nlohmann::json(nullptr)},
+            {"ttft_ms_max", a.metrics.ttft_ms_max > 0.0 ? nlohmann::json(a.metrics.ttft_ms_max) : nlohmann::json(nullptr)},
             {"total_time_s", a.metrics.has_total_time ? nlohmann::json(a.metrics.total_time_s) : nlohmann::json(nullptr)},
+            {"total_time_s_min", a.metrics.total_time_s_max > 0.0 ? nlohmann::json(a.metrics.total_time_s_min) : nlohmann::json(nullptr)},
+            {"total_time_s_max", a.metrics.total_time_s_max > 0.0 ? nlohmann::json(a.metrics.total_time_s_max) : nlohmann::json(nullptr)},
+            {"decode_tok_s_min", a.metrics.decode_tok_s_max > 0.0 ? nlohmann::json(a.metrics.decode_tok_s_min) : nlohmann::json(nullptr)},
+            {"decode_tok_s_max", a.metrics.decode_tok_s_max > 0.0 ? nlohmann::json(a.metrics.decode_tok_s_max) : nlohmann::json(nullptr)},
+            {"measured_input_tokens", a.metrics.measured_input_tokens},
+            {"qa_checked", a.metrics.qa_checked},
+            {"qa_passed", a.metrics.qa_passed},
+            {"vram_within_budget", a.metrics.vram_within_budget},
             {"vram_used_mib", a.metrics.vram_used_mib},
             {"peak_vram_by_gpu_mib", a.metrics.peak_vram_by_gpu_mib},
             {"peak_ram_mib", a.metrics.peak_ram_mib},
@@ -352,6 +392,27 @@ std::string fmt_metric(double v, int prec = 2) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(prec) << v;
     return oss.str();
+}
+
+bool valid_range(double lo, double hi) {
+    return hi > 0.0 && lo >= 0.0 && hi >= lo;
+}
+
+bool ranges_overlap(double a_lo, double a_hi, double b_lo, double b_hi) {
+    if (!valid_range(a_lo, a_hi) || !valid_range(b_lo, b_hi)) {
+        return false;
+    }
+    return a_lo <= b_hi && b_lo <= a_hi;
+}
+
+std::string normalize_spec(const std::string& s) {
+    std::string low;
+    low.reserve(s.size());
+    for (char c : s) {
+        low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (low == "none" || low == "off") return "";
+    return low;
 }
 
 std::vector<ProfileDeviceFingerprint> build_canonical_fingerprints(
@@ -435,7 +496,8 @@ std::string AutoTuner::make_profile_key(const std::string& model_path,
 SelectionResult AutoTuner::select_best(std::vector<TuneAttempt>& attempts,
                                        const std::string& goal,
                                        const std::string& required_workload_id,
-                                       int min_kv_rank) {
+                                       int min_kv_rank,
+                                       const SavedProfile* incumbent) {
     SelectionResult sel;
     const std::string norm_goal = normalize_goal(goal);
 
@@ -454,6 +516,14 @@ SelectionResult AutoTuner::select_best(std::vector<TuneAttempt>& attempts,
                                         ? error_category_to_string(att.metrics.error_category)
                                         : att.metrics.error;
             }
+            continue;
+        }
+        if (att.metrics.qa_checked && !att.metrics.qa_passed) {
+            att.reject_reason = "QA regression";
+            continue;
+        }
+        if (!att.metrics.vram_within_budget) {
+            att.reject_reason = "VRAM budget exceeded";
             continue;
         }
         if (!required_workload_id.empty() && !att.metrics.workload_id.empty() &&
@@ -541,6 +611,44 @@ SelectionResult AutoTuner::select_best(std::vector<TuneAttempt>& attempts,
         sel.runner_up_index = eligible_indices[1];
     }
 
+    if (incumbent != nullptr && incumbent->metrics.ok) {
+        const std::string inc_sig = incumbent->config.canonical_signature();
+        const auto& top = attempts[static_cast<std::size_t>(sel.winner_index)];
+        if (top.config.canonical_signature() != inc_sig) {
+            bool overlaps = false;
+            if (norm_goal == "interactive") {
+                overlaps = ranges_overlap(top.metrics.ttft_ms_min, top.metrics.ttft_ms_max,
+                                          incumbent->metrics.ttft_ms_min, incumbent->metrics.ttft_ms_max);
+            } else if (norm_goal == "long-context") {
+                overlaps = ranges_overlap(top.metrics.total_time_s_min, top.metrics.total_time_s_max,
+                                          incumbent->metrics.total_time_s_min, incumbent->metrics.total_time_s_max);
+            } else if (norm_goal == "balanced") {
+                overlaps = ranges_overlap(top.metrics.decode_tok_s_min, top.metrics.decode_tok_s_max,
+                                          incumbent->metrics.decode_tok_s_min, incumbent->metrics.decode_tok_s_max) &&
+                           ranges_overlap(top.metrics.ttft_ms_min, top.metrics.ttft_ms_max,
+                                          incumbent->metrics.ttft_ms_min, incumbent->metrics.ttft_ms_max);
+            } else {
+                overlaps = ranges_overlap(top.metrics.decode_tok_s_min, top.metrics.decode_tok_s_max,
+                                          incumbent->metrics.decode_tok_s_min, incumbent->metrics.decode_tok_s_max);
+            }
+            if (overlaps) {
+                int inc_idx = -1;
+                for (int idx : eligible_indices) {
+                    if (attempts[static_cast<std::size_t>(idx)].config.canonical_signature() == inc_sig) {
+                        inc_idx = idx;
+                        break;
+                    }
+                }
+                const std::string chal_name = top.candidate_name;
+                sel.runner_up_index = sel.winner_index;
+                sel.winner_index = inc_idx;
+                sel.rationale = "preserved working incumbent '" + incumbent->config.name +
+                                "' due to overlapping metric range with challenger '" + chal_name + "'";
+                return sel;
+            }
+        }
+    }
+
     const auto& w = attempts[static_cast<std::size_t>(sel.winner_index)];
     std::ostringstream rat;
     if (norm_goal == "interactive") {
@@ -583,7 +691,12 @@ CompatibilityResult AutoTuner::check_profile_compatibility(
     std::uint64_t context_size,
     const std::string& goal,
     const std::string& req_cache_k,
-    const std::string& req_cache_v) {
+    const std::string& req_cache_v,
+    const std::string& req_draft_k,
+    const std::string& req_draft_v,
+    const std::string& req_spec_type,
+    const std::string& current_patch_version,
+    std::uint64_t req_input_tokens) {
     CompatibilityResult res;
 
     if (!profile.model_arch.empty() && !meta.architecture.empty() &&
@@ -625,6 +738,42 @@ CompatibilityResult AutoTuner::check_profile_compatibility(
     }
     if (!req_cache_v.empty() && saved_v != req_cache_v) {
         res.mismatches.push_back("cache_type_v mismatch: saved=" + saved_v + ", requested=" + req_cache_v);
+    }
+
+    const std::string saved_dk =
+        !profile.draft_cache_type_k.empty() ? profile.draft_cache_type_k : profile.config.draft_cache_type_k;
+    const std::string saved_dv =
+        !profile.draft_cache_type_v.empty() ? profile.draft_cache_type_v : profile.config.draft_cache_type_v;
+    if (!req_draft_k.empty() && !saved_dk.empty() && saved_dk != req_draft_k) {
+        res.mismatches.push_back("draft_cache_type_k mismatch: saved=" + saved_dk + ", requested=" + req_draft_k);
+    }
+    if (!req_draft_v.empty() && !saved_dv.empty() && saved_dv != req_draft_v) {
+        res.mismatches.push_back("draft_cache_type_v mismatch: saved=" + saved_dv + ", requested=" + req_draft_v);
+    }
+
+    if (!req_spec_type.empty()) {
+        const std::string saved_spec =
+            normalize_spec(!profile.spec_type.empty() ? profile.spec_type : profile.config.spec_type);
+        const std::string wanted_spec = normalize_spec(req_spec_type);
+        if (saved_spec != wanted_spec) {
+            res.mismatches.push_back("spec_type mismatch: saved=" + (saved_spec.empty() ? "off" : saved_spec) +
+                                     ", requested=" + (wanted_spec.empty() ? "off" : wanted_spec));
+        }
+    }
+
+    if (!profile.backend_patch_version.empty() && !current_patch_version.empty() &&
+        profile.backend_patch_version != current_patch_version) {
+        res.mismatches.push_back("backend patch version mismatch: saved=" + profile.backend_patch_version +
+                                 ", current=" + current_patch_version);
+    }
+
+    const std::uint64_t saved_in_tok =
+        profile.measured_input_tokens > 0 ? profile.measured_input_tokens : profile.metrics.measured_input_tokens;
+    if (saved_in_tok > 0 && req_input_tokens > 0) {
+        if (req_input_tokens > saved_in_tok * 2 || saved_in_tok > req_input_tokens * 2) {
+            res.mismatches.push_back("input length mismatch: saved=" + std::to_string(saved_in_tok) +
+                                     " tok, requested=" + std::to_string(req_input_tokens) + " tok");
+        }
     }
 
     // Verify all devices recorded in the profile are still present and have compatible PCIe links.
@@ -699,6 +848,12 @@ std::optional<SavedProfile> AutoTuner::load_profile(const std::string& profiles_
         p.goal = j.value("goal", "performance");
         p.cache_type_k = j.value("cache_type_k", "");
         p.cache_type_v = j.value("cache_type_v", "");
+        p.draft_cache_type_k = j.value("draft_cache_type_k", "");
+        p.draft_cache_type_v = j.value("draft_cache_type_v", "");
+        p.spec_type = j.value("spec_type", "");
+        p.spec_draft_n_max = j.value("spec_draft_n_max", 0);
+        p.backend_patch_version = j.value("backend_patch_version", "");
+        p.measured_input_tokens = j.value("measured_input_tokens", 0ULL);
         p.runner_up_name = j.value("runner_up_name", "");
         p.selection_reason = j.value("selection_reason", "");
 
@@ -724,6 +879,10 @@ std::optional<SavedProfile> AutoTuner::load_profile(const std::string& profiles_
         }
         if (p.cache_type_k.empty()) p.cache_type_k = p.config.cache_type_k;
         if (p.cache_type_v.empty()) p.cache_type_v = p.config.cache_type_v;
+        if (p.draft_cache_type_k.empty()) p.draft_cache_type_k = p.config.draft_cache_type_k;
+        if (p.draft_cache_type_v.empty()) p.draft_cache_type_v = p.config.draft_cache_type_v;
+        if (p.spec_type.empty()) p.spec_type = p.config.spec_type;
+        if (p.spec_draft_n_max == 0) p.spec_draft_n_max = p.config.spec_draft_n_max;
 
         if (j.contains("metrics") && j["metrics"].is_object()) {
             const auto& mj = j["metrics"];
@@ -735,10 +894,32 @@ std::optional<SavedProfile> AutoTuner::load_profile(const std::string& profiles_
                 p.metrics.ttft_ms = mj["ttft_ms"].get<double>();
                 p.metrics.has_ttft = true;
             }
+            if (mj.contains("ttft_ms_min") && mj["ttft_ms_min"].is_number()) {
+                p.metrics.ttft_ms_min = mj["ttft_ms_min"].get<double>();
+            }
+            if (mj.contains("ttft_ms_max") && mj["ttft_ms_max"].is_number()) {
+                p.metrics.ttft_ms_max = mj["ttft_ms_max"].get<double>();
+            }
             if (mj.contains("total_time_s") && mj["total_time_s"].is_number()) {
                 p.metrics.total_time_s = mj["total_time_s"].get<double>();
                 p.metrics.has_total_time = true;
             }
+            if (mj.contains("total_time_s_min") && mj["total_time_s_min"].is_number()) {
+                p.metrics.total_time_s_min = mj["total_time_s_min"].get<double>();
+            }
+            if (mj.contains("total_time_s_max") && mj["total_time_s_max"].is_number()) {
+                p.metrics.total_time_s_max = mj["total_time_s_max"].get<double>();
+            }
+            if (mj.contains("decode_tok_s_min") && mj["decode_tok_s_min"].is_number()) {
+                p.metrics.decode_tok_s_min = mj["decode_tok_s_min"].get<double>();
+            }
+            if (mj.contains("decode_tok_s_max") && mj["decode_tok_s_max"].is_number()) {
+                p.metrics.decode_tok_s_max = mj["decode_tok_s_max"].get<double>();
+            }
+            p.metrics.measured_input_tokens = mj.value("measured_input_tokens", 0ULL);
+            p.metrics.qa_checked = mj.value("qa_checked", false);
+            p.metrics.qa_passed = mj.value("qa_passed", true);
+            p.metrics.vram_within_budget = mj.value("vram_within_budget", true);
             p.metrics.vram_used_mib = mj.value("vram_used_mib", 0);
             p.metrics.peak_ram_mib = mj.value("peak_ram_mib", 0);
             if (mj.contains("peak_vram_by_gpu_mib") && mj["peak_vram_by_gpu_mib"].is_array()) {
@@ -785,6 +966,12 @@ std::string AutoTuner::save_profile(const std::string& profiles_dir,
         {"goal", profile.goal},
         {"cache_type_k", profile.cache_type_k.empty() ? profile.config.cache_type_k : profile.cache_type_k},
         {"cache_type_v", profile.cache_type_v.empty() ? profile.config.cache_type_v : profile.cache_type_v},
+        {"draft_cache_type_k", profile.draft_cache_type_k.empty() ? profile.config.draft_cache_type_k : profile.draft_cache_type_k},
+        {"draft_cache_type_v", profile.draft_cache_type_v.empty() ? profile.config.draft_cache_type_v : profile.draft_cache_type_v},
+        {"spec_type", profile.spec_type.empty() ? profile.config.spec_type : profile.spec_type},
+        {"spec_draft_n_max", profile.spec_draft_n_max > 0 ? profile.spec_draft_n_max : profile.config.spec_draft_n_max},
+        {"backend_patch_version", profile.backend_patch_version},
+        {"measured_input_tokens", profile.measured_input_tokens > 0 ? profile.measured_input_tokens : profile.metrics.measured_input_tokens},
         {"runner_up_name", profile.runner_up_name},
         {"selection_reason", profile.selection_reason},
         {"config", profile.config.to_json()},
@@ -794,7 +981,17 @@ std::string AutoTuner::save_profile(const std::string& profiles_dir,
             {"warm_decode_tok_s", profile.metrics.warm_decode_tok_s},
             {"prompt_tok_s", profile.metrics.prompt_tok_s},
             {"ttft_ms", profile.metrics.has_ttft ? nlohmann::json(profile.metrics.ttft_ms) : nlohmann::json(nullptr)},
+            {"ttft_ms_min", profile.metrics.ttft_ms_max > 0.0 ? nlohmann::json(profile.metrics.ttft_ms_min) : nlohmann::json(nullptr)},
+            {"ttft_ms_max", profile.metrics.ttft_ms_max > 0.0 ? nlohmann::json(profile.metrics.ttft_ms_max) : nlohmann::json(nullptr)},
             {"total_time_s", profile.metrics.has_total_time ? nlohmann::json(profile.metrics.total_time_s) : nlohmann::json(nullptr)},
+            {"total_time_s_min", profile.metrics.total_time_s_max > 0.0 ? nlohmann::json(profile.metrics.total_time_s_min) : nlohmann::json(nullptr)},
+            {"total_time_s_max", profile.metrics.total_time_s_max > 0.0 ? nlohmann::json(profile.metrics.total_time_s_max) : nlohmann::json(nullptr)},
+            {"decode_tok_s_min", profile.metrics.decode_tok_s_max > 0.0 ? nlohmann::json(profile.metrics.decode_tok_s_min) : nlohmann::json(nullptr)},
+            {"decode_tok_s_max", profile.metrics.decode_tok_s_max > 0.0 ? nlohmann::json(profile.metrics.decode_tok_s_max) : nlohmann::json(nullptr)},
+            {"measured_input_tokens", profile.metrics.measured_input_tokens},
+            {"qa_checked", profile.metrics.qa_checked},
+            {"qa_passed", profile.metrics.qa_passed},
+            {"vram_within_budget", profile.metrics.vram_within_budget},
             {"vram_used_mib", profile.metrics.vram_used_mib},
             {"peak_vram_by_gpu_mib", profile.metrics.peak_vram_by_gpu_mib},
             {"peak_ram_mib", profile.metrics.peak_ram_mib},
@@ -953,6 +1150,11 @@ TuneReport AutoTuner::tune_with_runner(const std::string& model_path,
     best.metrics = winner.metrics;
     best.cache_type_k = winner.config.cache_type_k;
     best.cache_type_v = winner.config.cache_type_v;
+    best.draft_cache_type_k = winner.config.draft_cache_type_k;
+    best.draft_cache_type_v = winner.config.draft_cache_type_v;
+    best.spec_type = winner.config.spec_type;
+    best.spec_draft_n_max = winner.config.spec_draft_n_max;
+    best.measured_input_tokens = winner.metrics.measured_input_tokens;
     best.runner_up_name = report.runner_up_name;
     best.selection_reason = report.selection_reason;
     if (!winner.config.selected_gpu_uuids.empty()) {

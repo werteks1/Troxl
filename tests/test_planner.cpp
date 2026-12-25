@@ -796,6 +796,151 @@ int main() {
         EXPECT_TRUE(!warn_plan.warnings.empty());
     }
 
+    // 11. P2.10: AutoTuner hardening — QA regression, VRAM excess, overlapping-range incumbent guard,
+    //     extended compatibility checks, and all 4 goals on real P2 measured candidate metrics.
+    {
+        auto make_p2_att = [&](int idx, const std::string& name, std::uint32_t ub, std::uint32_t b,
+                               const std::string& spec, const std::string& dtk,
+                               double ttft, double ttft_lo, double ttft_hi,
+                               double dec, double dec_lo, double dec_hi,
+                               double tot, double tot_lo, double tot_hi,
+                               std::uint64_t in_tok = 12054, bool qa_checked = true,
+                               bool qa_ok = true, bool vram_ok = true) {
+            engine::optimizer::TuneAttempt a;
+            a.attempt_index = idx;
+            a.candidate_name = name;
+            a.config.name = name;
+            a.config.ubatch_size = ub;
+            a.config.batch_size = b;
+            a.config.cache_type_k = "q4_0";
+            a.config.cache_type_v = "q4_0";
+            a.config.draft_cache_type_k = dtk;
+            a.config.draft_cache_type_v = dtk;
+            a.config.spec_type = spec;
+            a.config.spec_draft_n_max = spec.empty() ? 0 : 2;
+            a.metrics.ok = true;
+            a.metrics.workload_id = "protocol:16k_long";
+            a.metrics.measured_input_tokens = in_tok;
+            a.metrics.ttft_ms = ttft;
+            a.metrics.has_ttft = ttft > 0.0;
+            a.metrics.ttft_ms_min = ttft_lo;
+            a.metrics.ttft_ms_max = ttft_hi;
+            a.metrics.warm_decode_tok_s = dec;
+            a.metrics.decode_tok_s_min = dec_lo;
+            a.metrics.decode_tok_s_max = dec_hi;
+            a.metrics.total_time_s = tot;
+            a.metrics.has_total_time = tot > 0.0;
+            a.metrics.total_time_s_min = tot_lo;
+            a.metrics.total_time_s_max = tot_hi;
+            a.metrics.qa_checked = qa_checked;
+            a.metrics.qa_passed = qa_ok;
+            a.metrics.vram_within_budget = vram_ok;
+            return a;
+        };
+
+        // 11a. All 4 goals on real P2 measured 12K/short numbers
+        std::vector<engine::optimizer::TuneAttempt> p2_pool = {
+            make_p2_att(1, "ub512_b1024", 512, 1024, "draft-mtp", "q4_0",
+                        34455.1, 34308.2, 34752.9, 48.84, 44.65, 52.36, 39.623, 39.530, 40.167),
+            make_p2_att(2, "ub1024_b2048", 1024, 2048, "draft-mtp", "q4_0",
+                        22395.3, 22341.6, 22508.2, 47.86, 47.22, 49.50, 27.742, 27.547, 27.837),
+            make_p2_att(3, "ub2048_b2048", 2048, 2048, "draft-mtp", "q4_0",
+                        15849.7, 15844.5, 15858.5, 47.13, 46.20, 47.52, 21.255, 21.225, 21.370),
+            make_p2_att(4, "mtp_off_ub2048", 2048, 2048, "", "",
+                        2117.3, 2106.9, 2176.2, 39.36, 38.38, 39.90, 28.351, 28.224, 28.480),
+        };
+        // Exclude mtp_off_ub2048 (short input) by using consistent pool for interactive/long/balanced/warm-decode
+        std::vector<engine::optimizer::TuneAttempt> p2_12k = {p2_pool[0], p2_pool[1], p2_pool[2]};
+        const auto s_int = engine::optimizer::AutoTuner::select_best(p2_12k, "interactive");
+        EXPECT_EQ(p2_12k[static_cast<std::size_t>(s_int.winner_index)].candidate_name, "ub2048_b2048");
+        const auto s_long = engine::optimizer::AutoTuner::select_best(p2_12k, "long-context");
+        EXPECT_EQ(p2_12k[static_cast<std::size_t>(s_long.winner_index)].candidate_name, "ub2048_b2048");
+        const auto s_warm = engine::optimizer::AutoTuner::select_best(p2_12k, "warm-decode");
+        EXPECT_EQ(p2_12k[static_cast<std::size_t>(s_warm.winner_index)].candidate_name, "ub512_b1024");
+        const auto s_bal = engine::optimizer::AutoTuner::select_best(p2_12k, "balanced");
+        EXPECT_EQ(p2_12k[static_cast<std::size_t>(s_bal.winner_index)].candidate_name, "ub2048_b2048");
+
+        // 11b. Overlapping range preserves working incumbent (warm-decode: ub2048 [46.20-47.52] vs ub512 [44.65-52.36])
+        engine::optimizer::SavedProfile inc;
+        inc.config = p2_12k[2].config;
+        inc.metrics = p2_12k[2].metrics;
+        const auto s_overlap =
+            engine::optimizer::AutoTuner::select_best(p2_12k, "warm-decode", "", 0, &inc);
+        EXPECT_EQ(p2_12k[static_cast<std::size_t>(s_overlap.winner_index)].candidate_name, "ub2048_b2048");
+        EXPECT_TRUE(s_overlap.rationale.find("overlapping") != std::string::npos);
+
+        // Non-overlapping clear improvement selects challenger (long-context: ub2048 [21.22-21.37] beats ub512 [39.53-40.17])
+        engine::optimizer::SavedProfile inc_slow;
+        inc_slow.config = p2_12k[0].config;
+        inc_slow.metrics = p2_12k[0].metrics;
+        const auto s_clear =
+            engine::optimizer::AutoTuner::select_best(p2_12k, "long-context", "", 0, &inc_slow);
+        EXPECT_EQ(p2_12k[static_cast<std::size_t>(s_clear.winner_index)].candidate_name, "ub2048_b2048");
+
+        // 11c. QA regression and VRAM excess reject even faster candidates; missing metrics rejected
+        std::vector<engine::optimizer::TuneAttempt> guarded = {
+            make_p2_att(1, "qa_fail_fast", 2048, 2048, "draft-mtp", "q4_0",
+                        1000.0, 990.0, 1010.0, 90.0, 88.0, 92.0, 10.0, 9.8, 10.2, 12054, true, false, true),
+            make_p2_att(2, "vram_over_fast", 2048, 2048, "draft-mtp", "q8_0",
+                        1100.0, 1090.0, 1110.0, 85.0, 84.0, 86.0, 11.0, 10.8, 11.2, 12054, true, true, false),
+            make_p2_att(3, "missing_tot", 2048, 2048, "draft-mtp", "q4_0",
+                        1200.0, 1190.0, 1210.0, 80.0, 79.0, 81.0, 0.0, 0.0, 0.0, 12054, true, true, true),
+            p2_12k[2],
+        };
+        const auto s_guard = engine::optimizer::AutoTuner::select_best(guarded, "long-context");
+        EXPECT_EQ(guarded[static_cast<std::size_t>(s_guard.winner_index)].candidate_name, "ub2048_b2048");
+        EXPECT_EQ(guarded[0].reject_reason, "QA regression");
+        EXPECT_EQ(guarded[1].reject_reason, "VRAM budget exceeded");
+        EXPECT_TRUE(guarded[2].reject_reason.find("total_time_s") != std::string::npos);
+
+        // 11d. Extended compatibility checks: draft KV, spec_type, patch version, measured input length
+        engine::optimizer::SavedProfile sp2;
+        sp2.schema_version = 2;
+        sp2.profile_key = "test_p210_compat";
+        sp2.model_path = "/models/Qwen4-35B-A3B.gguf";
+        sp2.model_id = engine::optimizer::AutoTuner::make_model_id(sp2.model_path, meta);
+        sp2.model_arch = meta.architecture;
+        sp2.llama_commit = "5dc06f60e";
+        sp2.backend_patch_version = "0001+0002";
+        sp2.context_size = 262144;
+        sp2.goal = "long-context";
+        sp2.cache_type_k = "q4_0";
+        sp2.cache_type_v = "q4_0";
+        sp2.draft_cache_type_k = "q4_0";
+        sp2.draft_cache_type_v = "q4_0";
+        sp2.spec_type = "draft-mtp";
+        sp2.spec_draft_n_max = 2;
+        sp2.measured_input_tokens = 12054;
+        sp2.devices = {{gpu.uuid, gpu.pci_bus_id, gpu.name, gpu.pcie_gen, gpu.pcie_width}};
+        sp2.config = p2_12k[2].config;
+        sp2.metrics = p2_12k[2].metrics;
+
+        const auto c_ok = engine::optimizer::AutoTuner::check_profile_compatibility(
+            sp2, sp2.model_path, meta, {gpu}, "5dc06f60e", 262144, "long-context",
+            "q4_0", "q4_0", "q4_0", "q4_0", "draft-mtp", "0001+0002", 12000);
+        EXPECT_TRUE(c_ok.compatible);
+
+        const auto c_bad = engine::optimizer::AutoTuner::check_profile_compatibility(
+            sp2, sp2.model_path, meta, {gpu}, "5dc06f60e", 262144, "long-context",
+            "q4_0", "q4_0", "f16", "f16", "off", "0001", 247560);
+        EXPECT_TRUE(!c_bad.compatible);
+        EXPECT_TRUE(c_bad.mismatches.size() >= 4U);
+
+        // Save/load round-trip preserves new fields
+        const auto p210_dir = std::filesystem::temp_directory_path() / "troxl_test_p210";
+        std::filesystem::remove_all(p210_dir);
+        engine::optimizer::AutoTuner::save_profile(p210_dir.string(), sp2);
+        const auto sp2_loaded = engine::optimizer::AutoTuner::load_profile(p210_dir.string(), sp2.profile_key);
+        std::filesystem::remove_all(p210_dir);
+        EXPECT_TRUE(sp2_loaded.has_value());
+        EXPECT_EQ(sp2_loaded->draft_cache_type_k, "q4_0");
+        EXPECT_EQ(sp2_loaded->spec_type, "draft-mtp");
+        EXPECT_EQ(sp2_loaded->backend_patch_version, "0001+0002");
+        EXPECT_EQ(sp2_loaded->measured_input_tokens, 12054ULL);
+        EXPECT_EQ(sp2_loaded->metrics.total_time_s_min, 21.225);
+        EXPECT_TRUE(sp2_loaded->metrics.qa_checked && sp2_loaded->metrics.qa_passed);
+    }
+
     std::cout << "test_planner PASSED\n";
     return 0;
 }

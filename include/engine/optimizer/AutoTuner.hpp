@@ -37,6 +37,16 @@ struct TuneMetrics {
     bool has_ttft = false;
     double total_time_s = 0.0;
     bool has_total_time = false;
+    std::uint64_t measured_input_tokens = 0;
+    double ttft_ms_min = 0.0;
+    double ttft_ms_max = 0.0;
+    double decode_tok_s_min = 0.0;
+    double decode_tok_s_max = 0.0;
+    double total_time_s_min = 0.0;
+    double total_time_s_max = 0.0;
+    bool qa_checked = false;
+    bool qa_passed = true;
+    bool vram_within_budget = true;
     int vram_used_mib = 0;
     std::vector<int> peak_vram_by_gpu_mib;
     int peak_ram_mib = 0;
@@ -90,6 +100,12 @@ struct SavedProfile {
     std::string goal = "performance";
     std::string cache_type_k;
     std::string cache_type_v;
+    std::string draft_cache_type_k;
+    std::string draft_cache_type_v;
+    std::string spec_type;
+    int spec_draft_n_max = 0;
+    std::string backend_patch_version;
+    std::uint64_t measured_input_tokens = 0;
     std::string runner_up_name;
     std::string selection_reason;
     scheduler::PlacementConfig config;
@@ -146,7 +162,8 @@ public:
     static SelectionResult select_best(std::vector<TuneAttempt>& attempts,
                                        const std::string& goal,
                                        const std::string& required_workload_id = "",
-                                       int min_kv_rank = 0);
+                                       int min_kv_rank = 0,
+                                       const SavedProfile* incumbent = nullptr);
 
     static CompatibilityResult check_profile_compatibility(
         const SavedProfile& profile,
@@ -157,7 +174,12 @@ public:
         std::uint64_t context_size,
         const std::string& goal,
         const std::string& req_cache_k = "",
-        const std::string& req_cache_v = "");
+        const std::string& req_cache_v = "",
+        const std::string& req_draft_k = "",
+        const std::string& req_draft_v = "",
+        const std::string& req_spec_type = "",
+        const std::string& current_patch_version = "",
+        std::uint64_t req_input_tokens = 0);
 
     static std::optional<SavedProfile> load_profile(const std::string& profiles_dir,
                                                     const std::string& profile_key);
