@@ -204,6 +204,7 @@ MemoryPlan MemoryManager::plan_single_gpu(const model::ModelMetadata& meta,
     gb.gpu_index = gpu.index;
     gb.device_name = gpu.name.empty() ? "CUDA0" : gpu.name;
     gb.device_uuid = gpu.uuid;
+    gb.pci_bus_id = gpu.pci_bus_id;
     gb.available_bytes = gpu_avail;
     gb.reserve_bytes = compute_vram_reserve_bytes(gpu, req.vram_reserve_bytes);
     gb.kv_cache_bytes =
@@ -351,6 +352,7 @@ MemoryPlan MemoryManager::plan_multi_gpu(const model::ModelMetadata& meta,
         db.gpu_index = g.index;
         db.device_name = g.name.empty() ? ("CUDA" + std::to_string(g.index)) : g.name;
         db.device_uuid = g.uuid;
+        db.pci_bus_id = g.pci_bus_id;
         db.available_bytes = g.free_vram_bytes;
         db.reserve_bytes = compute_vram_reserve_bytes(g, req.vram_reserve_bytes);
         db.kv_cache_bytes = static_cast<std::uint64_t>(static_cast<double>(total_kv) * frac);
@@ -424,7 +426,10 @@ RecheckResult MemoryManager::recheck_before_launch(const MemoryPlan& plan,
         }
         if (!match && !budget.pci_bus_id.empty()) {
             for (const auto& g : fresh_gpus) {
-                (void)g;
+                if (g.pci_bus_id == budget.pci_bus_id) {
+                    match = &g;
+                    break;
+                }
             }
         }
         if (!match && budget.gpu_index >= 0) {

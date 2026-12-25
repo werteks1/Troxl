@@ -538,6 +538,124 @@ int main() {
         std::filesystem::remove_all(compat_dir);
     }
 
+    // 9. Step 5: Order-independent GPU ranking, permutation test, capacity benefit, and single-GPU winner
+    {
+        engine::hardware::GpuInfo rtx;
+        rtx.name = "NVIDIA GeForce RTX 2060 SUPER";
+        rtx.uuid = "GPU-rtx2060s";
+        rtx.pci_bus_id = "0000:01:00.0";
+        rtx.total_vram_bytes = 8192ULL * kMiB;
+        rtx.free_vram_bytes = 7613ULL * kMiB;
+        rtx.sm_major = 7;
+        rtx.sm_minor = 5;
+        rtx.pcie_gen = 3;
+        rtx.pcie_width = 16;
+        rtx.has_tensor_cores = true;
+
+        engine::hardware::GpuInfo gtx;
+        gtx.name = "NVIDIA GeForce GTX 1660 Ti";
+        gtx.uuid = "GPU-gtx1660ti";
+        gtx.pci_bus_id = "0000:04:00.0";
+        gtx.total_vram_bytes = 6144ULL * kMiB;
+        gtx.free_vram_bytes = 5900ULL * kMiB;
+        gtx.sm_major = 7;
+        gtx.sm_minor = 5;
+        gtx.pcie_gen = 3;
+        gtx.pcie_width = 1;
+        gtx.has_tensor_cores = false;
+
+        // Permutation A: [RTX (0), GTX (1)]
+        auto rtx_a = rtx; rtx_a.index = 0; rtx_a.backend_device_name = "CUDA0";
+        auto gtx_a = gtx; gtx_a.index = 1; gtx_a.backend_device_name = "CUDA1";
+        // Permutation B: [GTX (0), RTX (1)]
+        auto gtx_b = gtx; gtx_b.index = 0; gtx_b.backend_device_name = "CUDA0";
+        auto rtx_b = rtx; rtx_b.index = 1; rtx_b.backend_device_name = "CUDA1";
+
+        const auto rank_a = engine::scheduler::PlacementPlanner::rank_gpus({rtx_a, gtx_a});
+        const auto rank_b = engine::scheduler::PlacementPlanner::rank_gpus({gtx_b, rtx_b});
+        EXPECT_EQ(rank_a.size(), 2U);
+        EXPECT_EQ(rank_b.size(), 2U);
+        EXPECT_EQ(rank_a[0].uuid, "GPU-rtx2060s");
+        EXPECT_EQ(rank_b[0].uuid, "GPU-rtx2060s");
+
+        const auto plan_a = engine::scheduler::PlacementPlanner::plan(meta, {rtx_a, gtx_a}, cpu, 16384, "performance");
+        const auto plan_b = engine::scheduler::PlacementPlanner::plan(meta, {gtx_b, rtx_b}, cpu, 16384, "performance");
+        EXPECT_TRUE(!plan_a.candidates.empty() && !plan_b.candidates.empty());
+
+        // Single-GPU candidates always target RTX 2060 Super and emit exact backend -dev flag
+        EXPECT_TRUE(!plan_a.candidates[0].is_multi_gpu);
+        EXPECT_TRUE(!plan_b.candidates[0].is_multi_gpu);
+        EXPECT_EQ(plan_a.candidates[0].selected_gpu_uuids[0], "GPU-rtx2060s");
+        EXPECT_EQ(plan_b.candidates[0].selected_gpu_uuids[0], "GPU-rtx2060s");
+        EXPECT_EQ(plan_a.candidates[0].backend_devices[0], "CUDA0");
+        EXPECT_EQ(plan_b.candidates[0].backend_devices[0], "CUDA1");
+        EXPECT_TRUE(has_arg(plan_a.candidates[0].to_llama_server_args(), "-dev"));
+        EXPECT_TRUE(has_arg(plan_a.candidates[0].to_llama_server_args(), "CUDA0"));
+        EXPECT_TRUE(has_arg(plan_b.candidates[0].to_llama_server_args(), "CUDA1"));
+
+        // 2-GPU candidates always order [RTX, GTX], weight RTX higher, and report x1 transfer overhead
+        const engine::scheduler::PlacementConfig* mg_a = nullptr;
+        const engine::scheduler::PlacementConfig* mg_b = nullptr;
+        for (const auto& c : plan_a.candidates) {
+            if (c.is_multi_gpu) { mg_a = &c; break; }
+        }
+        for (const auto& c : plan_b.candidates) {
+            if (c.is_multi_gpu) { mg_b = &c; break; }
+        }
+        EXPECT_TRUE(mg_a != nullptr && mg_b != nullptr);
+        EXPECT_EQ(mg_a->selected_gpu_uuids[0], "GPU-rtx2060s");
+        EXPECT_EQ(mg_a->selected_gpu_uuids[1], "GPU-gtx1660ti");
+        EXPECT_EQ(mg_b->selected_gpu_uuids[0], "GPU-rtx2060s");
+        EXPECT_EQ(mg_b->selected_gpu_uuids[1], "GPU-gtx1660ti");
+        EXPECT_TRUE(has_arg(mg_a->to_llama_server_args(), "CUDA0,CUDA1"));
+        EXPECT_TRUE(has_arg(mg_b->to_llama_server_args(), "CUDA1,CUDA0"));
+        EXPECT_TRUE(mg_a->estimated_transfer_overhead_ms > 0.0);
+        EXPECT_EQ(mg_a->tensor_split, mg_b->tensor_split);
+        const auto comma = mg_a->tensor_split.find(',');
+        EXPECT_TRUE(comma != std::string::npos);
+        const int w0 = std::stoi(mg_a->tensor_split.substr(0, comma));
+        const int w1 = std::stoi(mg_a->tensor_split.substr(comma + 1));
+        EXPECT_TRUE(w0 > w1);
+
+        // 256K q8_0/q8_0 rejected on single RTX 2060S, unlocked on 2-GPU with capacity_benefit_note
+        const auto plan_256k_mg =
+            engine::scheduler::PlacementPlanner::plan(meta, {gtx_b, rtx_b}, cpu, 262144, "long-context");
+        bool found_cap_benefit = false;
+        for (const auto& c : plan_256k_mg.candidates) {
+            if (c.is_multi_gpu && c.cache_type_k == "q8_0" && c.cache_type_v == "q8_0" &&
+                !c.capacity_benefit_note.empty()) {
+                found_cap_benefit = true;
+            }
+        }
+        EXPECT_TRUE(found_cap_benefit);
+
+        // Single-GPU winner test: when 1-GPU+CPU beats 2-GPU on speed, saved profile is 1-GPU only
+        const auto mg_dir = std::filesystem::temp_directory_path() / "troxl_test_single_winner";
+        std::filesystem::remove_all(mg_dir);
+        engine::optimizer::TuneOptions t_opts;
+        t_opts.context_size = 16384;
+        t_opts.goal = "performance";
+        t_opts.max_candidates = 6;
+        t_opts.profiles_dir = (mg_dir / "profiles").string();
+        t_opts.results_dir = (mg_dir / "results").string();
+
+        auto win_report = engine::optimizer::AutoTuner::tune_with_runner(
+            "/models/Qwen4-35B-A3B.gguf", meta, {gtx_b, rtx_b}, cpu, t_opts,
+            [&](const std::string&, const engine::scheduler::PlacementConfig& cfg,
+                const std::string&, const engine::optimizer::TuneOptions&) {
+                engine::optimizer::TuneMetrics m;
+                m.ok = true;
+                m.warm_decode_tok_s = cfg.is_multi_gpu ? 39.0 : 54.0;
+                m.vram_used_mib = cfg.is_multi_gpu ? 11000 : 7300;
+                return m;
+            });
+        EXPECT_TRUE(win_report.best.metrics.ok);
+        EXPECT_TRUE(!win_report.best.config.is_multi_gpu);
+        EXPECT_EQ(win_report.best.devices.size(), 1U);
+        EXPECT_EQ(win_report.best.devices[0].uuid, "GPU-rtx2060s");
+        std::filesystem::remove_all(mg_dir);
+    }
+
     std::cout << "test_planner PASSED\n";
     return 0;
 }

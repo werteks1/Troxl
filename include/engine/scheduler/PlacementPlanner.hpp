@@ -2,6 +2,7 @@
 
 #include "engine/hardware/CPUDiscovery.hpp"
 #include "engine/hardware/GPUDiscovery.hpp"
+#include "engine/hardware/HardwareProfiler.hpp"
 #include "engine/memory/MemoryManager.hpp"
 #include "engine/model/ModelInspector.hpp"
 
@@ -38,9 +39,16 @@ struct PlacementConfig {
     std::string spec_type;              // e.g. "draft-mtp"
     int spec_draft_n_max = 2;
 
-    // Зарезервировано для 2-GPU (Этап 3)
+    // Multi-GPU selection and placement metadata
     std::string split_mode = "layer";
     std::string tensor_split;
+    std::vector<std::string> selected_gpu_uuids;
+    std::vector<std::string> selected_pci_bus_ids;
+    std::vector<std::string> backend_devices; // e.g. {"CUDA0"} or {"CUDA1", "CUDA0"}
+    int main_gpu = -1;                        // -mg index inside backend_devices
+    bool is_multi_gpu = false;
+    double estimated_transfer_overhead_ms = 0.0;
+    std::string capacity_benefit_note;
     std::vector<std::string> override_tensors;
 
     memory::MemoryPlan estimated_memory;
@@ -68,13 +76,18 @@ struct PlanResult {
 
 class PlacementPlanner {
 public:
+    static std::vector<hardware::GpuInfo> rank_gpus(
+        const std::vector<hardware::GpuInfo>& gpus,
+        const hardware::HardwareProfile* hw_profile = nullptr);
+
     static PlanResult plan(
         const model::ModelMetadata& meta,
         const std::vector<hardware::GpuInfo>& gpus,
         const hardware::CpuInfo& cpu,
         std::uint64_t context_size = 16384,
         const std::string& goal = "performance",
-        const PlannerOptions& opts = {});
+        const PlannerOptions& opts = {},
+        const hardware::HardwareProfile* hw_profile = nullptr);
 
     static std::vector<PlacementConfig> generate_candidates(
         const model::ModelMetadata& meta,

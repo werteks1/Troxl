@@ -105,3 +105,46 @@ Dry-run:
 
 **Вывод:** на `16K` оценка `MemoryManager` консервативна и точна в пределах `~100–200 MiB`. На `256K` (`qwen4exp`) простая формула `kv + sqrt(ctx)` занижает `context` на `851 MiB` и `compute` на `307 MiB`, поэтому при ручном `--moe-cache-mib` требуется калибровка `qwen4exp` на `256K`; в текущем режиме `--moe-cache-fit` фактический кэш корректно сжимается до `1380 MiB`, оставляя `226 MiB` запаса на пике.
 
+## 7. Multi-GPU, телеметрия PCIe, статус P2 и откат
+
+### Живой вывод `./build/engine detect --pcie` (Linux-ПК, шаг 5)
+
+```text
+[GPU 0] NVIDIA GeForce RTX 2060 SUPER
+  UUID:         GPU-af5e17e1-874d-8791-4460-c100728b4490
+  PCI Bus ID:   0000:01:00.0
+  VRAM:         7.38 GiB free / 7.61 GiB total
+  Compute Cap:  SM 7.5 (Tensor Cores: yes)
+  PCIe Link:    Gen3 x16
+  PCIe Bench:   H2D=13.14 GB/s, D2H=13.17 GB/s
+  Act Latency:  b=1 2.0 us, b=512 161.2 us
+  P2P Status:   Single GPU
+```
+
+### Открытый чек-лист аппаратной проверки 2-GPU (ожидает райзер GTX 1660 Ti)
+
+Логика ранжирования (независимо от порядка обнаружения), `-dev`/`-mg`/`--tensor-split`, оценка штрафа PCIe 3.0 x1, `capacity_benefit_note` и отбор победителя покрыты синтетическими unit-тестами (`planner_test`: permutation test, capacity benefit, single-GPU winner). Аппаратная проверка остаётся открытой до подключения GTX 1660 Ti 6 ГБ через PCIe 3.0 x1:
+
+- [ ] Выполнить `./build/engine detect --pcie` с двумя GPU и зафиксировать `PCI Bus ID`, `H2D/D2H`, `P2P`/`StagedGPU2GPU` и задержки `b=1` / `b=512`.
+- [ ] Выполнить `./build/engine plan` и проверить, что основной картой выбрана RTX 2060 Super независимо от порядка обнаружения.
+- [ ] Сравнить по протоколу (`warmup=1, repeats=3`) 1-GPU+CPU против 2-GPU (`multi_gpu_prop_*`, `multi_gpu_asym_75_25`) на `16k_short`, `16k_long`, `256k_short`.
+- [ ] Проверить фактическое размещение слоёв и пиковую VRAM по обеим картам в логах `llama-server` и `vram_peak_by_gpu_mib`.
+
+### Статус P2
+
+- Патч предзагрузки профиля экспертов `patches/0001-moe-cache-expert-profile.patch` уже применён в `llama.cpp`.
+- Замеры времени ожидания передач и доли попаданий в MoE-кэш, а также отдельные CUDA-операции отложены до появления счётчиков backend и аппаратного профилирования на стенде с двумя GPU.
+
+### Реестр коммитов и откат
+
+| # | Коммит | Область | Проверка | Откат |
+| --- | --- | --- | --- | --- |
+| 1 | `7c0770f` | Protocol benchmark, классификация ошибок, гигиена портов, `docs/BASELINE_REPORT.md` | `6/6` `bench_e2e_test`, живые `16k_short`, `16k_long`, `256k_short`, `256k_full` timeout + `port_in_use` | `git revert 7c0770f` |
+| 2 | `ba8c4ef` | `AutoTuner`: категории ошибок, OOM-only ретраи, дедупликация, журнал попыток | `5/5` CTest на Mac и ПК, 0 предупреждений | `git revert ba8c4ef` |
+| 3 | `51cf04b` | `MemoryManager` и `PlacementPlanner`: покарточный бюджет, резерв, запрет сжатия контекста, pre-launch recheck | `5/5` CTest на Mac и ПК, сверка прогноза с фактом VRAM | `git revert 51cf04b` |
+| 4 | `a26fe01` | Цели выбора профиля (`performance`/`interactive`/`long-request`/`balanced`), совместимость `schema_version: 2` (с загрузкой `v1`), диагностика `BenchRunner` | `5/5` CTest на Mac и ПК | `git revert a26fe01` |
+| 5 | *(текущий)* | Multi-GPU `rank_gpus`, `HardwareProfiler::profile_all` с P2P/staged fallback, `pci_bus_id`, `-dev`/`-mg`, permutation/capacity/winner тесты | `5/5` CTest на Mac и ПК, живой `detect --pcie` и `plan` | `git revert <HEAD>` |
+
+**Ограничения:** аппаратная проверка 2-GPU не проводилась (установлена только RTX 2060 SUPER); полный прогон `256k_full` (`245760` токенов) не завершался из-за ~28 минут prefill при `~145.5 tok/s`; `MonitorServer` по-прежнему читает существующие `schema_version: 1` профили без изменений.
+
+

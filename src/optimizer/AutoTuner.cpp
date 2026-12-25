@@ -361,6 +361,7 @@ std::vector<ProfileDeviceFingerprint> build_canonical_fingerprints(
     for (const auto& g : gpus) {
         ProfileDeviceFingerprint fp;
         fp.uuid = g.uuid;
+        fp.pci_bus_id = g.pci_bus_id;
         fp.name = g.name;
         fp.pcie_gen = g.pcie_gen;
         fp.pcie_width = g.pcie_width;
@@ -641,7 +642,12 @@ CompatibilityResult AutoTuner::check_profile_compatibility(
                 match = &g;
                 break;
             }
-            if (req_dev.uuid.empty() && !req_dev.name.empty() && g.name == req_dev.name) {
+            if (!req_dev.pci_bus_id.empty() && g.pci_bus_id == req_dev.pci_bus_id) {
+                match = &g;
+                break;
+            }
+            if (req_dev.uuid.empty() && req_dev.pci_bus_id.empty() &&
+                !req_dev.name.empty() && g.name == req_dev.name) {
                 match = &g;
                 break;
             }
@@ -949,6 +955,21 @@ TuneReport AutoTuner::tune_with_runner(const std::string& model_path,
     best.cache_type_v = winner.config.cache_type_v;
     best.runner_up_name = report.runner_up_name;
     best.selection_reason = report.selection_reason;
+    if (!winner.config.selected_gpu_uuids.empty()) {
+        std::vector<hardware::GpuInfo> used_gpus;
+        for (const auto& u : winner.config.selected_gpu_uuids) {
+            for (const auto& g : gpus) {
+                if (!u.empty() && g.uuid == u) {
+                    used_gpus.push_back(g);
+                    break;
+                }
+            }
+        }
+        if (!used_gpus.empty()) {
+            best.devices = build_canonical_fingerprints(used_gpus);
+            best.gpu_uuid = used_gpus.front().uuid;
+        }
+    }
 
     report.attempt_log_path = write_attempt_journal(report, opts);
     const auto saved_path = save_profile(opts.profiles_dir, best);

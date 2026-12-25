@@ -10,6 +10,8 @@ struct GpuInfo {
     int index = -1;
     std::string name;
     std::string uuid;
+    std::string pci_bus_id;
+    std::string backend_device_name;
     std::uint64_t total_vram_bytes = 0;
     std::uint64_t free_vram_bytes = 0;
     int sm_major = 0;

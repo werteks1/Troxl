@@ -82,28 +82,51 @@ int cmd_detect(bool measure_pcie) {
         std::cout << "No CUDA GPUs detected.\n";
     } else {
         engine::hardware::HardwareProfiler profiler;
-        for (const auto& g : gpus) {
+        engine::hardware::HardwareProfile hw_profile;
+        if (measure_pcie) {
+            hw_profile = profiler.profile_all(gpus);
+        }
+        for (std::size_t idx = 0; idx < gpus.size(); ++idx) {
+            const auto& g = gpus[idx];
             std::cout << "[GPU " << g.index << "] " << g.name << "\n"
-                      << "  UUID:         " << g.uuid << "\n"
-                      << "  VRAM:         " << format_gib(g.free_vram_bytes) << " free / "
+                      << "  UUID:         " << g.uuid << "\n";
+            if (!g.pci_bus_id.empty()) {
+                std::cout << "  PCI Bus ID:   " << g.pci_bus_id << "\n";
+            }
+            std::cout << "  VRAM:         " << format_gib(g.free_vram_bytes) << " free / "
                       << format_gib(g.total_vram_bytes) << " total\n"
                       << "  Compute Cap:  SM " << g.sm_major << "." << g.sm_minor
                       << " (Tensor Cores: " << (g.has_tensor_cores ? "yes" : "no") << ")\n"
                       << "  PCIe Link:    Gen" << g.pcie_gen << " x" << g.pcie_width << "\n";
-            if (measure_pcie) {
-                const auto tm = profiler.measure_transfers(g.index);
+            if (measure_pcie && idx < hw_profile.gpu_transfers.size()) {
+                const auto& tm = hw_profile.gpu_transfers[idx];
                 if (tm.measured) {
                     std::cout << std::fixed << std::setprecision(2)
                               << "  PCIe Bench:   H2D=" << tm.h2d_gbps << " GB/s, "
                               << "D2H=" << tm.d2h_gbps << " GB/s";
-                    if (tm.p2p_gbps > 0.0) {
+                    if (tm.p2p_measured && tm.p2p_gbps > 0.0) {
                         std::cout << ", P2P=" << tm.p2p_gbps << " GB/s";
+                    } else if (tm.staged_gpu2gpu_gbps > 0.0) {
+                        std::cout << ", StagedGPU2GPU~" << tm.staged_gpu2gpu_gbps << " GB/s";
                     }
                     std::cout << "\n"
                               << std::fixed << std::setprecision(1)
                               << "  Act Latency:  b=1 " << tm.activation_latency_us << " us, "
                               << "b=512 " << tm.activation_batch512_us << " us\n";
                 }
+                if (!tm.p2p_note.empty()) {
+                    std::cout << "  P2P Status:   " << tm.p2p_note << "\n";
+                }
+            }
+        }
+        if (measure_pcie && !hw_profile.peer_links.empty()) {
+            std::cout << "\n=== GPU <-> GPU Peer Links ===\n";
+            for (const auto& link : hw_profile.peer_links) {
+                std::cout << "  GPU " << link.src_index << " -> GPU " << link.dst_index
+                          << ": p2p=" << (link.p2p_supported ? "yes" : "no")
+                          << ", bw=" << std::fixed << std::setprecision(2) << link.bandwidth_gbps << " GB/s"
+                          << ", lat=" << std::setprecision(1) << link.activation_latency_us << " us"
+                          << " (" << link.note << ")\n";
             }
         }
     }
@@ -271,7 +294,19 @@ int cmd_plan(const std::string& model_path,
         for (std::size_t i = 0; i < plan_res.candidates.size(); ++i) {
             const auto& c = plan_res.candidates[i];
             const auto& mem = c.estimated_memory;
-            std::cout << "\n[" << (i + 1) << "] " << c.name << " (" << c.strategy << ")\n";
+            std::cout << "\n[" << (i + 1) << "] " << c.name << " (" << c.strategy
+                      << (c.is_multi_gpu ? ", multi-GPU" : "") << ")\n";
+            if (!c.backend_devices.empty()) {
+                std::cout << "  Devices:  " << join_args(c.backend_devices)
+                          << (c.main_gpu >= 0 ? (" (main_gpu=" + std::to_string(c.main_gpu) + ")") : "") << "\n";
+            }
+            if (c.is_multi_gpu) {
+                std::cout << "  Transfer: est. overhead " << std::fixed << std::setprecision(3)
+                          << c.estimated_transfer_overhead_ms << " ms/token\n";
+            }
+            if (!c.capacity_benefit_note.empty()) {
+                std::cout << "  Benefit:  " << c.capacity_benefit_note << "\n";
+            }
             for (const auto& b : mem.gpu_budgets) {
                 std::cout << "  " << b.format_breakdown() << "\n";
             }
@@ -439,7 +474,8 @@ int cmd_run(const std::string& model_path,
                                              : (cfg.fit_target_mib > 0
                                                     ? static_cast<std::uint64_t>(cfg.fit_target_mib) * 1024ULL * 1024ULL
                                                     : 0ULL);
-                check_plan = engine::memory::MemoryManager::plan_single_gpu(meta, fresh_gpus.front(), cpu, req);
+                const auto ranked = engine::scheduler::PlacementPlanner::rank_gpus(fresh_gpus);
+                check_plan = engine::memory::MemoryManager::plan_single_gpu(meta, ranked.front(), cpu, req);
             }
             const auto recheck = engine::memory::MemoryManager::recheck_before_launch(check_plan, fresh_gpus);
             if (!recheck.ok) {

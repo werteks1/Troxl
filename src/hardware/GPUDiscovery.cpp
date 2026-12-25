@@ -51,10 +51,16 @@ std::vector<GpuInfo> GPUDiscovery::discover() {
         GpuInfo info;
         info.index = i;
         info.name = prop.name;
+        info.backend_device_name = "CUDA" + std::to_string(i);
         info.sm_major = prop.major;
         info.sm_minor = prop.minor;
         info.total_vram_bytes = static_cast<std::uint64_t>(prop.totalGlobalMem);
         info.has_tensor_cores = infer_tensor_cores(prop.major, info.name);
+
+        char pci_buf[32]{};
+        if (cudaDeviceGetPCIBusId(pci_buf, sizeof(pci_buf), i) == cudaSuccess) {
+            info.pci_bus_id = pci_buf;
+        }
 
         // Format CUDA UUID as GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
         char uuid_buf[64]{};
