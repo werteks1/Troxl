@@ -31,6 +31,8 @@ struct PlacementConfig {
     int parallel = 1;
     std::string cache_type_k = "q8_0";
     std::string cache_type_v = "q8_0";
+    std::string draft_cache_type_k; // empty = backend default (f16)
+    std::string draft_cache_type_v;
     bool flash_attn = true;
     int threads = 5;
     int threads_batch = 6;

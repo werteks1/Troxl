@@ -111,29 +111,32 @@ int main() {
     EXPECT_TRUE(has_arg(args, "draft-mtp"));
     EXPECT_TRUE(has_arg(args, "1-5"));
 
-    // At 256K with head_dim=384, q8_0/q8_0 exceeds 7613 MiB and must be rejected explicitly,
-    // while q8_0/q4_0 and q4_0/q4_0 (ub=128) fit and are returned.
+    // At 256K with head_dim=384 and f16 MTP draft KV, both q8_0/q8_0 and q8_0/q4_0 (ub=512)
+    // exceed 7613 MiB and must be rejected explicitly, while q4_0/q4_0 (ub=128) fits.
     const auto plan_256k =
         engine::scheduler::PlacementPlanner::plan(meta, {gpu}, cpu, 262144, "long-context");
     const auto& cands_256k = plan_256k.candidates;
-    EXPECT_TRUE(cands_256k.size() >= 2);
-    EXPECT_EQ(cands_256k[0].cache_type_k, "q8_0");
+    EXPECT_TRUE(cands_256k.size() >= 1);
+    EXPECT_EQ(cands_256k[0].cache_type_k, "q4_0");
     EXPECT_EQ(cands_256k[0].cache_type_v, "q4_0");
-    EXPECT_EQ(cands_256k[1].cache_type_k, "q4_0");
-    EXPECT_EQ(cands_256k[1].cache_type_v, "q4_0");
-    EXPECT_EQ(cands_256k[1].ubatch_size, 128U);
-    EXPECT_EQ(cands_256k[1].spec_type, "draft-mtp");
-    EXPECT_TRUE(cands_256k[1].estimated_memory.max_moe_cache_bytes >
-                cands_256k[0].estimated_memory.max_moe_cache_bytes);
+    EXPECT_EQ(cands_256k[0].ubatch_size, 128U);
+    EXPECT_EQ(cands_256k[0].spec_type, "draft-mtp");
+    EXPECT_TRUE(cands_256k[0].estimated_memory.max_moe_cache_bytes > 512ULL * kMiB);
     EXPECT_TRUE(!plan_256k.rejected.empty());
     bool q8_rejected = false;
+    bool q8q4_rejected = false;
     for (const auto& r : plan_256k.rejected) {
         if (r.name == "moe_cache_fit_share95" && r.reason.find("deficit") != std::string::npos &&
             r.reason.find("GPU 0") != std::string::npos) {
             q8_rejected = true;
         }
+        if (r.name == "moe_cache_kv_q8_q4" && r.reason.find("deficit") != std::string::npos &&
+            r.reason.find("GPU 0") != std::string::npos) {
+            q8q4_rejected = true;
+        }
     }
     EXPECT_TRUE(q8_rejected);
+    EXPECT_TRUE(q8q4_rejected);
 
     // 5. JSON round-trip & profile persistence
     const auto j = best_16k.to_json();
@@ -654,6 +657,119 @@ int main() {
         EXPECT_EQ(win_report.best.devices.size(), 1U);
         EXPECT_EQ(win_report.best.devices[0].uuid, "GPU-rtx2060s");
         std::filesystem::remove_all(mg_dir);
+    }
+
+    // 10. P2 Step 2: Exact qwen4exp hybrid-idx + MTP + SSM + compute regression tests against PC probes
+    {
+        engine::model::ModelMetadata q4;
+        q4.architecture = "qwen4exp";
+        q4.name = "Qwen4-35B-A3B";
+        q4.block_count = 41;
+        q4.context_length = 1048576;
+        q4.full_attention_layers = 10;
+        q4.ssm_layers = 30;
+        q4.has_mtp = true;
+        q4.mtp_layers = 1;
+        q4.embedding_length = 2048;
+        q4.attention_head_count = 16;
+        q4.attention_head_count_kv = 2;
+        q4.head_dim_k = 256;
+        q4.head_dim_v = 256;
+        q4.expert_count = 256;
+        q4.expert_used_count = 8;
+        q4.ssm_conv_kernel = 4;
+        q4.ssm_inner_size = 4096;
+        q4.ssm_state_size = 128;
+        q4.ssm_group_count = 16;
+        q4.ssm_time_step_rank = 32;
+        q4.indexer_head_count = 4;
+        q4.indexer_key_length = 128;
+        q4.indexer_top_k = 2048;
+        q4.indexer_kpool_ratio = 4;
+        q4.indexer_layers = 10;
+        q4.trunk_tensor_bytes = 2635ULL * kMiB;
+        q4.token_embd_bytes = 273ULL * kMiB;
+        q4.expert_tensor_bytes = 20928ULL * kMiB;
+        q4.ple_tensor_bytes = 10987ULL * kMiB;
+        q4.total_tensor_bytes = q4.trunk_tensor_bytes + q4.expert_tensor_bytes + q4.ple_tensor_bytes;
+
+        engine::hardware::GpuInfo rtx_p2 = gpu;
+        rtx_p2.free_vram_bytes = 7559ULL * kMiB;
+
+        auto abs_diff = [](std::uint64_t a, std::uint64_t b) {
+            return (a > b) ? (a - b) : (b - a);
+        };
+
+        struct ProbePoint {
+            std::uint64_t ctx;
+            std::uint32_t ub;
+            const char* tk;
+            const char* tv;
+            const char* dtk;
+            const char* dtv;
+            bool mtp;
+            std::uint64_t actual_context_mib;
+            std::uint64_t actual_compute_mib;
+            std::uint64_t actual_moe_cache_mib;
+        };
+
+        // Includes training points (16K, 64K, 256K) and hold-out points (32K, 128K) from PC probes.
+        const ProbePoint probes[] = {
+            {16384,  128, "q4_0", "q4_0", "f16",  "f16",  true,  225,  228, 4158},
+            {32768,  128, "q4_0", "q4_0", "f16",  "f16",  true,  378,  398, 3835}, // hold-out
+            {65536,  128, "q4_0", "q4_0", "f16",  "f16",  true,  683,  400, 3528},
+            {131072, 128, "q4_0", "q4_0", "f16",  "f16",  true,  1293, 453, 2866}, // hold-out
+            {262144, 128, "q4_0", "q4_0", "f16",  "f16",  true,  2513, 719, 1380},
+            {16384,  512, "q4_0", "q4_0", "f16",  "f16",  true,  225,  284, 4102},
+            {16384,  512, "q8_0", "q8_0", "f16",  "f16",  true,  325,  284, 4002},
+            {262144, 128, "q4_0", "q4_0", "f16",  "f16",  false, 1868, 719, 2063},
+            {262144, 128, "q4_0", "q4_0", "q4_0", "q4_0", true,  2053, 719, 1839},
+        };
+
+        for (const auto& pp : probes) {
+            engine::memory::MemoryRequest req;
+            req.context_size = pp.ctx;
+            req.ubatch_size = pp.ub;
+            req.batch_size = 4096;
+            req.cache_type_k = pp.tk;
+            req.cache_type_v = pp.tv;
+            req.draft_cache_type_k = pp.dtk;
+            req.draft_cache_type_v = pp.dtv;
+            req.enable_mtp = pp.mtp;
+            req.use_moe_cache = true;
+            req.vram_reserve_bytes = 512ULL * kMiB;
+
+            const auto plan = engine::memory::MemoryManager::plan_single_gpu(q4, rtx_p2, cpu, req);
+            const auto& gb = plan.gpu_budget;
+            const std::uint64_t pred_ctx_mib =
+                (gb.kv_cache_bytes + gb.indexer_cache_bytes + gb.mtp_cache_bytes + gb.recurrent_state_bytes) / kMiB;
+            const std::uint64_t pred_compute_mib = gb.scratch_bytes / kMiB;
+            const std::uint64_t pred_weights_mib = gb.weights_bytes / kMiB;
+
+            EXPECT_EQ(pred_weights_mib, 2362ULL); // token_embd excluded from GPU trunk
+            EXPECT_TRUE(abs_diff(pred_ctx_mib, pp.actual_context_mib) <= 2ULL);
+            EXPECT_TRUE(abs_diff(pred_compute_mib, pp.actual_compute_mib) <= 15ULL);
+            EXPECT_TRUE(plan.warnings.empty());
+
+            // Verify reserve is counted exactly once in required_bytes().
+            const std::uint64_t manual_sum =
+                gb.weights_bytes + gb.kv_cache_bytes + gb.indexer_cache_bytes +
+                gb.mtp_cache_bytes + gb.recurrent_state_bytes + gb.scratch_bytes +
+                gb.moe_cache_bytes + gb.reserve_bytes;
+            EXPECT_EQ(gb.required_bytes(), manual_sum);
+            EXPECT_EQ(gb.reserve_bytes, 512ULL * kMiB);
+        }
+
+        // Missing SSM dims must emit explicit fallback warning
+        engine::model::ModelMetadata partial_hybrid = q4;
+        partial_hybrid.ssm_inner_size = 0;
+        partial_hybrid.ssm_state_size = 0;
+        engine::memory::MemoryRequest warn_req;
+        warn_req.context_size = 16384;
+        warn_req.ubatch_size = 128;
+        warn_req.vram_reserve_bytes = 512ULL * kMiB;
+        const auto warn_plan = engine::memory::MemoryManager::plan_single_gpu(partial_hybrid, rtx_p2, cpu, warn_req);
+        EXPECT_TRUE(!warn_plan.warnings.empty());
     }
 
     std::cout << "test_planner PASSED\n";

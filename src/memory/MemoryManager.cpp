@@ -30,9 +30,12 @@ std::uint64_t mib_ceil(std::uint64_t bytes) {
 
 std::uint64_t resolve_trunk_bytes(const model::ModelMetadata& meta) {
     if (meta.trunk_tensor_bytes > 0) {
-        return meta.trunk_tensor_bytes;
+        // token_embd.weight stays on host CPU in llama.cpp.
+        return sat_sub(meta.trunk_tensor_bytes, meta.token_embd_bytes);
     }
-    return sat_sub(sat_sub(meta.total_tensor_bytes, meta.expert_tensor_bytes), meta.ple_tensor_bytes);
+    return sat_sub(
+        sat_sub(sat_sub(meta.total_tensor_bytes, meta.expert_tensor_bytes), meta.ple_tensor_bytes),
+        meta.token_embd_bytes);
 }
 
 std::string format_device_label(const DeviceBudget& b) {
@@ -50,6 +53,8 @@ std::string format_device_label(const DeviceBudget& b) {
 std::uint64_t DeviceBudget::required_bytes() const {
     std::uint64_t total = weights_bytes;
     total = sat_add(total, kv_cache_bytes);
+    total = sat_add(total, indexer_cache_bytes);
+    total = sat_add(total, mtp_cache_bytes);
     total = sat_add(total, recurrent_state_bytes);
     total = sat_add(total, scratch_bytes);
     total = sat_add(total, moe_cache_bytes);
@@ -69,8 +74,14 @@ std::string DeviceBudget::format_breakdown() const {
     std::ostringstream oss;
     oss << format_device_label(*this)
         << ": weights=" << (weights_bytes / kMiB) << " MiB"
-        << ", kv=" << (kv_cache_bytes / kMiB) << " MiB"
-        << ", ssm=" << (recurrent_state_bytes / kMiB) << " MiB"
+        << ", kv=" << (kv_cache_bytes / kMiB) << " MiB";
+    if (indexer_cache_bytes > 0) {
+        oss << ", idx=" << (indexer_cache_bytes / kMiB) << " MiB";
+    }
+    if (mtp_cache_bytes > 0) {
+        oss << ", mtp=" << (mtp_cache_bytes / kMiB) << " MiB";
+    }
+    oss << ", ssm=" << (recurrent_state_bytes / kMiB) << " MiB"
         << ", scratch=" << (scratch_bytes / kMiB) << " MiB"
         << ", moe_cache=" << (moe_cache_bytes / kMiB) << " MiB"
         << ", reserve=" << (reserve_bytes / kMiB) << " MiB"
@@ -130,15 +141,71 @@ std::uint64_t MemoryManager::estimate_kv_cache_bytes(const model::ModelMetadata&
     const double raw = static_cast<double>(l_attn) * static_cast<double>(h_kv) *
                        static_cast<double>(context_size) *
                        (static_cast<double>(d_k) * bpe_k + static_cast<double>(d_v) * bpe_v);
-    // ~4% на выравнивание блоков GGML и метаданные контекста
+    if (meta.indexer_key_length > 0) {
+        // Exact hybrid-idx accounting adds mem_idx + MTP separately; add only target context metadata pad (~5 MiB).
+        return sat_add(static_cast<std::uint64_t>(std::llround(raw)), 5ULL * kMiB);
+    }
+    // ~4% на выравнивание блоков GGML и метаданные для классических моделей без метаданных индексатора
     return static_cast<std::uint64_t>(raw * 1.04);
+}
+
+std::uint64_t MemoryManager::estimate_indexer_cache_bytes(const model::ModelMetadata& meta,
+                                                          std::uint64_t context_size,
+                                                          const std::string& type_k) {
+    if (meta.indexer_key_length == 0) {
+        return 0;
+    }
+    const std::uint64_t layers =
+        meta.indexer_layers > 0
+            ? meta.indexer_layers
+            : (meta.full_attention_layers > 0 ? meta.full_attention_layers : meta.block_count);
+    const std::uint64_t kpool_row = (meta.indexer_kpool_ratio > 0) ? 2ULL : 1ULL;
+    const double bpe_k = bytes_per_kv_element(type_k);
+    const double raw = static_cast<double>(layers) * static_cast<double>(context_size) *
+                       static_cast<double>(meta.indexer_key_length * kpool_row) * bpe_k;
+    return static_cast<std::uint64_t>(std::llround(raw));
+}
+
+std::uint64_t MemoryManager::estimate_mtp_context_bytes(const model::ModelMetadata& meta,
+                                                        std::uint64_t context_size,
+                                                        const std::string& draft_type_k,
+                                                        const std::string& draft_type_v) {
+    if (!meta.has_mtp || meta.mtp_layers == 0) {
+        return 0;
+    }
+    const std::uint64_t h_kv =
+        meta.attention_head_count_kv > 0 ? meta.attention_head_count_kv : meta.attention_head_count;
+    const std::uint64_t d_k =
+        meta.head_dim_k > 0
+            ? meta.head_dim_k
+            : (meta.attention_head_count > 0 ? meta.embedding_length / meta.attention_head_count : 128);
+    const std::uint64_t d_v = meta.head_dim_v > 0 ? meta.head_dim_v : d_k;
+    const double bpe_dk = bytes_per_kv_element(draft_type_k.empty() ? "f16" : draft_type_k);
+    const double bpe_dv = bytes_per_kv_element(draft_type_v.empty() ? "f16" : draft_type_v);
+
+    double raw = static_cast<double>(meta.mtp_layers) * static_cast<double>(h_kv) *
+                 static_cast<double>(context_size) *
+                 (static_cast<double>(d_k) * bpe_dk + static_cast<double>(d_v) * bpe_dv);
+    if (meta.indexer_key_length > 0) {
+        const std::uint64_t kpool_row = (meta.indexer_kpool_ratio > 0) ? 2ULL : 1ULL;
+        raw += static_cast<double>(meta.mtp_layers) * static_cast<double>(context_size) *
+               static_cast<double>(meta.indexer_key_length * kpool_row) * bpe_dk;
+    }
+    return sat_add(static_cast<std::uint64_t>(std::llround(raw)), 5ULL * kMiB);
 }
 
 std::uint64_t MemoryManager::estimate_recurrent_state_bytes(const model::ModelMetadata& meta) {
     if (meta.ssm_layers == 0) {
         return 0;
     }
-    // ~5.5 MiB на SSM/DeltaNet слой (подтверждено замерами qwen4exp: ~160 MiB при 30 слоях)
+    if (meta.ssm_inner_size > 0 && meta.ssm_state_size > 0) {
+        const std::uint64_t conv_k = (meta.ssm_conv_kernel > 1) ? (meta.ssm_conv_kernel - 1) : 3ULL;
+        const std::uint64_t conv_ch = meta.ssm_inner_size + 2ULL * meta.ssm_group_count * meta.ssm_state_size;
+        const std::uint64_t conv_elems = conv_k * conv_ch;
+        const std::uint64_t state_elems = meta.ssm_inner_size * meta.ssm_state_size;
+        return meta.ssm_layers * sat_add(conv_elems, state_elems) * sizeof(float);
+    }
+    // Фолбэк для старых GGUF без точных SSM-размерностей
     return static_cast<std::uint64_t>(static_cast<double>(meta.ssm_layers) * 5.5 * static_cast<double>(kMiB));
 }
 
@@ -146,8 +213,26 @@ std::uint64_t MemoryManager::estimate_compute_scratch_bytes(const model::ModelMe
                                                             std::uint32_t ubatch_size,
                                                             std::uint64_t context_size,
                                                             bool enable_mtp) {
-    // Калибровка по Stage 1 на SM 7.5:
-    // ub=512: 284 MiB (16K), 444 MiB (64K), 514 MiB (128K); ub=2048: ~2078 MiB.
+    if (meta.indexer_key_length > 0 && meta.indexer_head_count > 0) {
+        // First-principles QSA indexer scoring buffer: ubatch * indexer_n_head * sizeof(float) * ctx
+        // Calibrated base from 16K ub=128 (228 MiB) & ub=512 (284 MiB); validated on hold-out 32K/128K.
+        const double base_ub_mib =
+            (ubatch_size >= 128)
+                ? (196.0 + static_cast<double>(ubatch_size - 128U) * (56.0 / 384.0))
+                : (98.0 + 98.0 * (static_cast<double>(ubatch_size) / 128.0));
+        // Pool/mask buffer scales linearly with context; ub=128->512 delta at 16K is captured in base_ub_mib.
+        // Hold-out 32K/128K validated within 0-2 MiB; ub!=128 at 256K will be checked in Section 2 ubatch sweep.
+        const double idx_eff_ub = static_cast<double>(std::min<std::uint32_t>(ubatch_size, 128U));
+        const double idx_score_mib =
+            (idx_eff_ub * static_cast<double>(meta.indexer_head_count) *
+             4.0 * static_cast<double>(context_size)) /
+            static_cast<double>(kMiB);
+        const double qsa_floor_mib =
+            (context_size > 16384 && meta.indexer_kpool_ratio > 0) ? 398.0 : 0.0;
+        return static_cast<std::uint64_t>(std::llround(std::max(qsa_floor_mib, base_ub_mib + idx_score_mib) * static_cast<double>(kMiB)));
+    }
+
+    // Калибровка для плотных / гибридных моделей без QSA-индексатора:
     const double ub_scale = static_cast<double>(ubatch_size) / 512.0;
     const double base_ub_mib = (ubatch_size <= 512)
                                    ? (240.0 * ub_scale)
@@ -170,9 +255,13 @@ MemoryPlan MemoryManager::plan_cpu_only(const model::ModelMetadata& meta,
     plan.ram_budget.device_name = "Host RAM";
     plan.ram_budget.available_bytes = ram_avail;
     plan.ram_budget.reserve_bytes = 2ULL * kGiB;
-    plan.ram_budget.weights_bytes = sat_add(trunk_bytes, expert_bytes);
+    plan.ram_budget.weights_bytes = sat_add(sat_add(trunk_bytes, meta.token_embd_bytes), expert_bytes);
     plan.ram_budget.kv_cache_bytes =
         estimate_kv_cache_bytes(meta, req.context_size, req.cache_type_k, req.cache_type_v);
+    plan.ram_budget.indexer_cache_bytes =
+        estimate_indexer_cache_bytes(meta, req.context_size, req.cache_type_k);
+    plan.ram_budget.mtp_cache_bytes =
+        req.enable_mtp ? estimate_mtp_context_bytes(meta, req.context_size, req.draft_cache_type_k, req.draft_cache_type_v) : 0ULL;
     plan.ram_budget.recurrent_state_bytes = estimate_recurrent_state_bytes(meta);
     plan.ram_budget.scratch_bytes = 1ULL * kGiB;
     plan.ram_budget.moe_cache_bytes = 0;
@@ -200,6 +289,13 @@ MemoryPlan MemoryManager::plan_single_gpu(const model::ModelMetadata& meta,
     const std::uint64_t ram_avail =
         cpu.mem_available_bytes > 0 ? cpu.mem_available_bytes : cpu.mem_total_bytes;
 
+    if (meta.ssm_layers > 0 && (meta.ssm_inner_size == 0 || meta.ssm_state_size == 0)) {
+        plan.warnings.push_back("Missing GGUF SSM dimensions; using fallback 5.5 MiB/layer heuristic");
+    }
+    if (meta.architecture == "qwen4exp" && meta.indexer_key_length == 0) {
+        plan.warnings.push_back("Missing GGUF indexer metadata for qwen4exp; context/compute estimate may under-predict");
+    }
+
     DeviceBudget& gb = plan.gpu_budget;
     gb.gpu_index = gpu.index;
     gb.device_name = gpu.name.empty() ? "CUDA0" : gpu.name;
@@ -209,15 +305,21 @@ MemoryPlan MemoryManager::plan_single_gpu(const model::ModelMetadata& meta,
     gb.reserve_bytes = compute_vram_reserve_bytes(gpu, req.vram_reserve_bytes);
     gb.kv_cache_bytes =
         estimate_kv_cache_bytes(meta, req.context_size, req.cache_type_k, req.cache_type_v);
+    gb.indexer_cache_bytes =
+        estimate_indexer_cache_bytes(meta, req.context_size, req.cache_type_k);
+    gb.mtp_cache_bytes =
+        req.enable_mtp ? estimate_mtp_context_bytes(meta, req.context_size, req.draft_cache_type_k, req.draft_cache_type_v) : 0ULL;
     gb.recurrent_state_bytes = estimate_recurrent_state_bytes(meta);
     gb.scratch_bytes =
         estimate_compute_scratch_bytes(meta, req.ubatch_size, req.context_size, req.enable_mtp);
 
-    // Неэкспертные веса (trunk) всегда стремятся на GPU; PLE остаётся на CPU.
+    // Неэкспертные веса (trunk без token_embd) стремятся на GPU; PLE и token_embd остаются на CPU.
     const std::uint64_t trunk_bytes = resolve_trunk_bytes(meta);
 
     std::uint64_t fixed_gpu_need = trunk_bytes;
     fixed_gpu_need = sat_add(fixed_gpu_need, gb.kv_cache_bytes);
+    fixed_gpu_need = sat_add(fixed_gpu_need, gb.indexer_cache_bytes);
+    fixed_gpu_need = sat_add(fixed_gpu_need, gb.mtp_cache_bytes);
     fixed_gpu_need = sat_add(fixed_gpu_need, gb.recurrent_state_bytes);
     fixed_gpu_need = sat_add(fixed_gpu_need, gb.scratch_bytes);
     fixed_gpu_need = sat_add(fixed_gpu_need, gb.reserve_bytes);
@@ -322,6 +424,10 @@ MemoryPlan MemoryManager::plan_multi_gpu(const model::ModelMetadata& meta,
     const std::uint64_t trunk_bytes = resolve_trunk_bytes(meta);
     const std::uint64_t total_kv =
         estimate_kv_cache_bytes(meta, req.context_size, req.cache_type_k, req.cache_type_v);
+    const std::uint64_t total_idx =
+        estimate_indexer_cache_bytes(meta, req.context_size, req.cache_type_k);
+    const std::uint64_t total_mtp =
+        req.enable_mtp ? estimate_mtp_context_bytes(meta, req.context_size, req.draft_cache_type_k, req.draft_cache_type_v) : 0ULL;
     const std::uint64_t total_ssm = estimate_recurrent_state_bytes(meta);
     const std::uint64_t per_gpu_scratch =
         estimate_compute_scratch_bytes(meta, req.ubatch_size, req.context_size, req.enable_mtp);
@@ -356,6 +462,8 @@ MemoryPlan MemoryManager::plan_multi_gpu(const model::ModelMetadata& meta,
         db.available_bytes = g.free_vram_bytes;
         db.reserve_bytes = compute_vram_reserve_bytes(g, req.vram_reserve_bytes);
         db.kv_cache_bytes = static_cast<std::uint64_t>(static_cast<double>(total_kv) * frac);
+        db.indexer_cache_bytes = static_cast<std::uint64_t>(static_cast<double>(total_idx) * frac);
+        db.mtp_cache_bytes = (i == 0) ? total_mtp : 0ULL;
         db.recurrent_state_bytes = static_cast<std::uint64_t>(static_cast<double>(total_ssm) * frac);
         db.scratch_bytes = per_gpu_scratch;
         const std::uint64_t gpu_trunk = static_cast<std::uint64_t>(static_cast<double>(trunk_bytes) * frac);
@@ -365,7 +473,7 @@ MemoryPlan MemoryManager::plan_multi_gpu(const model::ModelMetadata& meta,
 
         if (meta.expert_count > 0 && meta.expert_tensor_bytes > 0 && req.use_moe_cache) {
             const std::uint64_t fixed = sat_add(
-                sat_add(db.weights_bytes, db.kv_cache_bytes),
+                sat_add(db.weights_bytes, sat_add(db.kv_cache_bytes, sat_add(db.indexer_cache_bytes, db.mtp_cache_bytes))),
                 sat_add(db.recurrent_state_bytes, sat_add(db.scratch_bytes, db.reserve_bytes)));
             const std::uint64_t headroom = sat_sub(db.available_bytes, fixed);
             const std::uint64_t expert_share =

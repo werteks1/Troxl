@@ -138,6 +138,14 @@ std::vector<std::string> PlacementConfig::to_llama_server_args() const {
     args.push_back(cache_type_k);
     args.push_back("-ctv");
     args.push_back(cache_type_v);
+    if (!draft_cache_type_k.empty()) {
+        args.push_back("-ctkd");
+        args.push_back(draft_cache_type_k);
+    }
+    if (!draft_cache_type_v.empty()) {
+        args.push_back("-ctvd");
+        args.push_back(draft_cache_type_v);
+    }
     args.push_back("-fa");
     args.push_back(flash_attn ? "on" : "off");
     args.push_back("-c");
@@ -216,6 +224,8 @@ nlohmann::json PlacementConfig::to_json() const {
         {"parallel", parallel},
         {"cache_type_k", cache_type_k},
         {"cache_type_v", cache_type_v},
+        {"draft_cache_type_k", draft_cache_type_k},
+        {"draft_cache_type_v", draft_cache_type_v},
         {"flash_attn", flash_attn},
         {"threads", threads},
         {"threads_batch", threads_batch},
@@ -260,6 +270,8 @@ PlacementConfig PlacementConfig::from_json(const nlohmann::json& j) {
     c.parallel = j.value("parallel", 1);
     c.cache_type_k = j.value("cache_type_k", "q8_0");
     c.cache_type_v = j.value("cache_type_v", "q8_0");
+    c.draft_cache_type_k = j.value("draft_cache_type_k", "");
+    c.draft_cache_type_v = j.value("draft_cache_type_v", "");
     c.flash_attn = j.value("flash_attn", true);
     c.threads = j.value("threads", 5);
     c.threads_batch = j.value("threads_batch", 6);

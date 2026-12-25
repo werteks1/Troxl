@@ -41,6 +41,19 @@ struct ModelMetadata {
     bool has_mtp = false;
     std::uint64_t mtp_layers = 0;
 
+    // Точные параметры SSM / Indexer (QSA) / Hyper-Connection из GGUF
+    std::uint64_t ssm_conv_kernel = 0;
+    std::uint64_t ssm_inner_size = 0;
+    std::uint64_t ssm_state_size = 0;
+    std::uint64_t ssm_group_count = 0;
+    std::uint64_t ssm_time_step_rank = 0;
+    std::uint64_t indexer_head_count = 0;
+    std::uint64_t indexer_key_length = 0;
+    std::uint64_t indexer_top_k = 0;
+    std::uint64_t indexer_kpool_ratio = 0;
+    std::uint64_t indexer_layers = 0;
+    std::uint64_t hyper_connection_count = 0;
+
     // Дополнительные ключи (например, с "full_attention", "interval", "ssm", "nextn")
     std::map<std::string, std::string> extra_keys;
 
@@ -48,6 +61,7 @@ struct ModelMetadata {
     std::map<std::string, std::uint64_t> bytes_by_type;
     std::uint64_t total_tensor_bytes = 0;
     std::uint64_t trunk_tensor_bytes = 0;
+    std::uint64_t token_embd_bytes = 0;
     std::uint64_t expert_tensor_bytes = 0;
     std::uint64_t expert_tensor_count = 0;
     std::uint64_t ple_tensor_bytes = 0;

@@ -233,6 +233,8 @@ int cmd_plan(const std::string& model_path,
                 {"device_uuid", b.device_uuid},
                 {"weights_mib", b.weights_bytes / (1024ULL * 1024ULL)},
                 {"kv_mib", b.kv_cache_bytes / (1024ULL * 1024ULL)},
+                {"indexer_mib", b.indexer_cache_bytes / (1024ULL * 1024ULL)},
+                {"mtp_mib", b.mtp_cache_bytes / (1024ULL * 1024ULL)},
                 {"ssm_mib", b.recurrent_state_bytes / (1024ULL * 1024ULL)},
                 {"scratch_mib", b.scratch_bytes / (1024ULL * 1024ULL)},
                 {"moe_cache_mib", b.moe_cache_bytes / (1024ULL * 1024ULL)},
@@ -261,6 +263,7 @@ int cmd_plan(const std::string& model_path,
                 }
                 item["gpu_budgets"] = std::move(gpus_j);
                 item["ram_budget"] = budget_to_json(c.estimated_memory.ram_budget);
+                item["warnings"] = c.estimated_memory.warnings;
                 cand_arr.push_back(std::move(item));
             }
             nlohmann::json rej_arr = nlohmann::json::array();
@@ -317,6 +320,9 @@ int cmd_plan(const std::string& model_path,
                           << ", RAM weights=" << format_mib(mem.ram_budget.weights_bytes)
                           << ", fits_vram=" << (mem.fits_vram ? "yes" : "no")
                           << ", fits_ram=" << (mem.fits_ram ? "yes" : "no") << "\n";
+            }
+            for (const auto& w : mem.warnings) {
+                std::cout << "  Warning:  " << w << "\n";
             }
             std::cout << "  Args:     " << join_args(c.to_llama_server_args()) << "\n";
         }
@@ -463,6 +469,8 @@ int cmd_run(const std::string& model_path,
                 req.batch_size = cfg.batch_size;
                 req.cache_type_k = cfg.cache_type_k;
                 req.cache_type_v = cfg.cache_type_v;
+                req.draft_cache_type_k = cfg.draft_cache_type_k.empty() ? "f16" : cfg.draft_cache_type_k;
+                req.draft_cache_type_v = cfg.draft_cache_type_v.empty() ? "f16" : cfg.draft_cache_type_v;
                 req.enable_mtp = !cfg.spec_type.empty();
                 req.use_moe_cache = (cfg.strategy == "moe_cache");
                 req.n_cpu_moe = cfg.n_cpu_moe;

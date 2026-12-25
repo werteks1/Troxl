@@ -160,6 +160,7 @@ struct ParsedValue {
     std::uint64_t uint_val = 0;
     bool has_string = false;
     std::string str_val;
+    std::vector<std::uint64_t> uint_array;
     std::string display;
 };
 
@@ -175,6 +176,11 @@ bool is_interesting_key(const std::string& key) {
         ".attention.head_count_kv",
         ".attention.key_length",
         ".attention.value_length",
+        ".attention.compress_ratios",
+        ".attention.indexer.head_count",
+        ".attention.indexer.key_length",
+        ".attention.indexer.top_k",
+        ".hyper_connection.count",
         ".expert_count",
         ".expert_used_count",
         ".nextn_predict_layers",
@@ -188,7 +194,8 @@ bool is_interesting_key(const std::string& key) {
     if (key.find("full_attention") != std::string::npos ||
         key.find("interval") != std::string::npos ||
         key.find("ssm") != std::string::npos ||
-        key.find("nextn") != std::string::npos) {
+        key.find("nextn") != std::string::npos ||
+        key.find("indexer") != std::string::npos) {
         return true;
     }
     return false;
@@ -284,15 +291,29 @@ ParsedValue read_gguf_value(std::ifstream& in, GgufValueType type) {
                 pv.display = "[string array, len=" + std::to_string(len) + "]";
                 return pv;
             }
-            if (len <= 16 && scalar_size(elem_type) > 0) {
+            if (len <= 256 && scalar_size(elem_type) > 0) {
+                const bool is_int = (elem_type == GgufValueType::UINT8 || elem_type == GgufValueType::INT8 ||
+                                     elem_type == GgufValueType::UINT16 || elem_type == GgufValueType::INT16 ||
+                                     elem_type == GgufValueType::UINT32 || elem_type == GgufValueType::INT32 ||
+                                     elem_type == GgufValueType::UINT64 || elem_type == GgufValueType::INT64);
                 std::ostringstream oss;
                 oss << "[";
                 for (std::uint64_t i = 0; i < len; ++i) {
-                    if (i > 0) oss << ", ";
-                    oss << read_gguf_value(in, elem_type).display;
+                    const auto elem = read_gguf_value(in, elem_type);
+                    if (is_int && elem.has_uint) {
+                        pv.uint_array.push_back(elem.uint_val);
+                    }
+                    if (len <= 16) {
+                        if (i > 0) oss << ", ";
+                        oss << elem.display;
+                    }
                 }
-                oss << "]";
-                pv.display = oss.str();
+                if (len <= 16) {
+                    oss << "]";
+                    pv.display = oss.str();
+                } else {
+                    pv.display = "[array, len=" + std::to_string(len) + "]";
+                }
                 return pv;
             }
             if (const std::size_t elem_sz = scalar_size(elem_type); elem_sz > 0) {
@@ -392,6 +413,15 @@ void read_shard_tensors(const std::string& path,
                 else if (match_key("attention.value_length")) meta.head_dim_v = v.uint_val;
                 else if (match_key("expert_count")) meta.expert_count = v.uint_val;
                 else if (match_key("expert_used_count")) meta.expert_used_count = v.uint_val;
+                else if (match_key("ssm.conv_kernel")) meta.ssm_conv_kernel = v.uint_val;
+                else if (match_key("ssm.inner_size")) meta.ssm_inner_size = v.uint_val;
+                else if (match_key("ssm.state_size")) meta.ssm_state_size = v.uint_val;
+                else if (match_key("ssm.group_count")) meta.ssm_group_count = v.uint_val;
+                else if (match_key("ssm.time_step_rank")) meta.ssm_time_step_rank = v.uint_val;
+                else if (match_key("attention.indexer.head_count")) meta.indexer_head_count = v.uint_val;
+                else if (match_key("attention.indexer.key_length")) meta.indexer_key_length = v.uint_val;
+                else if (match_key("attention.indexer.top_k")) meta.indexer_top_k = v.uint_val;
+                else if (match_key("hyper_connection.count")) meta.hyper_connection_count = v.uint_val;
                 else if (match_key("full_attention_interval") || ends_with(k, ".full_attention_interval")) {
                     meta.full_attention_interval = v.uint_val;
                 } else if (match_key("nextn_predict_layers") || ends_with(k, ".nextn_predict_layers")) {
@@ -399,12 +429,36 @@ void read_shard_tensors(const std::string& path,
                     if (v.uint_val > 0) meta.has_mtp = true;
                 }
             }
-
             if (k.find("full_attention") != std::string::npos ||
                 k.find("interval") != std::string::npos ||
                 k.find("ssm") != std::string::npos ||
-                k.find("nextn") != std::string::npos) {
+                k.find("nextn") != std::string::npos ||
+                k.find("indexer") != std::string::npos) {
                 meta.extra_keys[k] = v.display;
+            }
+        }
+        // Parse compress_ratios after block_count/mtp_layers are known (std::map iterates alphabetically).
+        const std::uint64_t target_layers =
+            (meta.block_count > meta.mtp_layers) ? (meta.block_count - meta.mtp_layers) : meta.block_count;
+        for (const auto& [k, v] : parsed_kvs) {
+            auto match_key = [&](const std::string& suffix) {
+                return (!prefix.empty() && k == prefix + suffix) || (prefix.empty() && ends_with(k, "." + suffix));
+            };
+            if (!v.uint_array.empty() && match_key("attention.compress_ratios")) {
+                const std::size_t limit =
+                    (target_layers > 0 && target_layers < v.uint_array.size())
+                        ? static_cast<std::size_t>(target_layers)
+                        : v.uint_array.size();
+                std::uint64_t non_zero = 0;
+                for (std::size_t idx = 0; idx < limit; ++idx) {
+                    if (v.uint_array[idx] > 0) {
+                        ++non_zero;
+                        if (meta.indexer_kpool_ratio == 0) {
+                            meta.indexer_kpool_ratio = v.uint_array[idx];
+                        }
+                    }
+                }
+                meta.indexer_layers = non_zero;
             }
         }
     }
@@ -444,6 +498,9 @@ void read_shard_tensors(const std::string& path,
             ++meta.expert_tensor_count;
         } else {
             meta.trunk_tensor_bytes += t.size_bytes;
+            if (t.name == "token_embd.weight") {
+                meta.token_embd_bytes += t.size_bytes;
+            }
         }
 
         meta.tensors.push_back(std::move(t));

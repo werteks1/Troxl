@@ -19,6 +19,8 @@ struct DeviceBudget {
     std::uint64_t reserve_bytes = 0;
     std::uint64_t weights_bytes = 0;
     std::uint64_t kv_cache_bytes = 0;
+    std::uint64_t indexer_cache_bytes = 0;
+    std::uint64_t mtp_cache_bytes = 0;
     std::uint64_t recurrent_state_bytes = 0;
     std::uint64_t scratch_bytes = 0;
     std::uint64_t moe_cache_bytes = 0;
@@ -35,6 +37,8 @@ struct MemoryRequest {
     std::uint32_t batch_size = 2048;
     std::string cache_type_k = "q8_0";
     std::string cache_type_v = "q8_0";
+    std::string draft_cache_type_k = "f16";
+    std::string draft_cache_type_v = "f16";
     bool enable_mtp = false;
     bool use_moe_cache = true;
     int n_cpu_moe = 0;
@@ -51,6 +55,7 @@ struct MemoryPlan {
     bool fits_vram = false;
     bool fits_ram = false;
     bool can_pin_dio = false;
+    std::vector<std::string> warnings;
     std::string rejection_reason;
 };
 
@@ -68,6 +73,13 @@ public:
                                                  std::uint64_t context_size,
                                                  const std::string& type_k,
                                                  const std::string& type_v);
+    static std::uint64_t estimate_indexer_cache_bytes(const model::ModelMetadata& meta,
+                                                      std::uint64_t context_size,
+                                                      const std::string& type_k);
+    static std::uint64_t estimate_mtp_context_bytes(const model::ModelMetadata& meta,
+                                                    std::uint64_t context_size,
+                                                    const std::string& draft_type_k,
+                                                    const std::string& draft_type_v);
     static std::uint64_t estimate_recurrent_state_bytes(const model::ModelMetadata& meta);
     static std::uint64_t estimate_compute_scratch_bytes(const model::ModelMetadata& meta,
                                                         std::uint32_t ubatch_size,
