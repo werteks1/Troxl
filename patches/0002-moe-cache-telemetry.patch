@@ -1,0 +1,177 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp	2026-12-25 17:22:42.709629724 +0300
++++ b/src/llama-moe-cache.cpp	2026-12-25 17:22:42.710612407 +0300
+@@ -249,10 +249,13 @@
+     // returns false if the ids select more distinct experts than there are slots
+     template <typename F>
+     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
+-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
++            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, size_t * n_evict = nullptr) {
+         fills.clear();
+         cpu.clear();
+         n_hit = 0;
++        if (n_evict != nullptr) {
++            *n_evict = 0;
++        }
+ 
+         if (++seen_gen == 0) {
+             std::fill(seen.begin(), seen.end(), 0);
+@@ -336,6 +339,9 @@
+             const int32_t s = victim(il);
+             if (key_of[s] >= 0) {
+                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++                if (n_evict != nullptr) {
++                    (*n_evict)++;
++                }
+             } else {
+                 n_filled++;
+             }
+@@ -1062,7 +1068,8 @@
+             bool    ok         = false; // the device looks up and fills the cache within the graph
+             bool    host_newer = true;  // the host changed the cache since the last upload
+             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
+-            int64_t counts[2]  = {};    // hits and misses of the device at the last download
++            int64_t counts[2]     = {}; // hits and misses of the device at the last download
++            int32_t prev_n_filled = 0;  // filled slots at the last host/device sync
+         } dev;
+     };
+ 
+@@ -1088,10 +1095,12 @@
+     };
+ 
+     struct stats {
+-        size_t hits   = 0;
+-        size_t misses = 0;
+-        size_t cpu    = 0; // misses computed on the CPU
+-        size_t bytes  = 0;
++        size_t  hits      = 0;
++        size_t  misses    = 0;
++        size_t  cpu       = 0; // misses computed on the CPU
++        size_t  evictions = 0;
++        size_t  bytes     = 0;
++        int64_t wait_us   = 0;
+     };
+ 
+     static constexpr int64_t max_batch = 32;
+@@ -1176,6 +1185,9 @@
+     std::vector<float> profile_loaded;
+     uint32_t           profile_n_expert = 0;
+ 
++    // LLAMA_MOE_CACHE_STATS=1: toggleable per-phase telemetry (off by default)
++    bool telemetry_enabled = false;
++
+     // slot maps in host memory
+     ggml_context_ptr ctx_host;
+     ggml_backend_buffer_ptr buf_host;
+@@ -1667,6 +1679,8 @@
+             }
+         }
+ 
++        const char * env_stats = getenv("LLAMA_MOE_CACHE_STATS");
++        telemetry_enabled = (env_stats != nullptr && strcmp(env_stats, "1") == 0);
+         load_and_preload_profile(no_alloc);
+     }
+ 
+@@ -2360,6 +2374,7 @@
+                 ggml_backend_tensor_set(g.dev.carry, carry.data(), 0, ggml_nbytes(g.dev.carry));
+             }
+ 
++            g.dev.prev_n_filled = lru.n_filled;
+             g.dev.host_newer = false;
+         }
+         g.dev.dev_newer = true;
+@@ -2370,6 +2385,7 @@
+         if (!g.dev.dev_newer) {
+             return;
+         }
++        const int64_t t_dl0 = telemetry_enabled ? ggml_time_us() : 0;
+         ggml_backend_synchronize(devices[g.id].backend);
+ 
+         moe_cache_lru & lru = g.lru;
+@@ -2417,14 +2433,23 @@
+         for (const ggml_tensor * t : g.ref) {
+             expert_bytes += t->nb[2];
+         }
+-        stats_small.hits   += counts[0] - g.dev.counts[0];
+-        stats_small.misses += counts[1] - g.dev.counts[1];
+-        stats_small.bytes  += (counts[1] - g.dev.counts[1])*expert_bytes;
++        const int64_t dev_hits   = counts[0] - g.dev.counts[0];
++        const int64_t dev_fills  = counts[1] - g.dev.counts[1];
++        const int64_t delta_fill = std::max<int64_t>(0, (int64_t) lru.n_filled - (int64_t) g.dev.prev_n_filled);
++        const size_t  dev_evict  = (dev_fills > delta_fill) ? (size_t) (dev_fills - delta_fill) : 0;
++        stats_small.hits      += (dev_hits > 0 ? (size_t) dev_hits : 0);
++        stats_small.misses    += (dev_fills > 0 ? (size_t) dev_fills : 0);
++        stats_small.evictions += dev_evict;
++        stats_small.bytes     += (dev_fills > 0 ? (size_t) dev_fills : 0) * expert_bytes;
++        g.dev.prev_n_filled    = lru.n_filled;
+ 
+         // the device counts the misses that it copied, the host part the others
+         const size_t n_cpu = hp.n_cpu.exchange(0);
+         stats_small.misses += n_cpu;
+         stats_small.cpu    += n_cpu;
++        if (telemetry_enabled) {
++            stats_small.wait_us += ggml_time_us() - t_dl0;
++        }
+ 
+         g.dev.counts[0] = counts[0];
+         g.dev.counts[1] = counts[1];
+@@ -2691,7 +2716,8 @@
+             return (size_t) (acc >> 16);
+         };
+         size_t n_hit = 0;
+-        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
++        size_t n_evict = 0;
++        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit, telemetry_enabled ? &n_evict : nullptr)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
+         if (has_cpu) {
+@@ -2707,6 +2733,7 @@
+         }
+ 
+         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
++        const int64_t t_up0 = telemetry_enabled ? ggml_time_us() : 0;
+         size_t bytes = 0;
+         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+             const ggml_tensor * w    = l.experts[ip];
+@@ -2747,10 +2774,14 @@
+         }
+ 
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+-        st.hits   += n_hit;
+-        st.misses += fills.size() + cpu.size();
+-        st.cpu    += cpu.size();
+-        st.bytes  += bytes;
++        st.hits      += n_hit;
++        st.misses    += fills.size() + cpu.size();
++        st.cpu       += cpu.size();
++        st.evictions += n_evict;
++        st.bytes     += bytes;
++        if (telemetry_enabled) {
++            st.wait_us += ggml_time_us() - t_up0;
++        }
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+@@ -3064,6 +3095,22 @@
+         };
+         log("ubatch <= 8", stats_small);
+         log("ubatch  > 8", stats_large);
++        if (telemetry_enabled) {
++            auto log_tel = [](const char * phase, const stats & st) {
++                const size_t accesses = st.hits + st.misses;
++                const size_t gpu_fills = st.misses >= st.cpu ? (st.misses - st.cpu) : 0;
++                char hit_buf[32];
++                if (accesses == 0) {
++                    snprintf(hit_buf, sizeof(hit_buf), "N/A");
++                } else {
++                    snprintf(hit_buf, sizeof(hit_buf), "%.2f%%", 100.0 * st.hits / accesses);
++                }
++                LLAMA_LOG_INFO("llama_moe_cache_telemetry: phase=%s accesses=%zu hits=%zu misses=%zu gpu_fills=%zu cpu_misses=%zu evictions=%zu hit_rate=%s bytes=%zu wait_ms=%.3f\n",
++                    phase, accesses, st.hits, st.misses, gpu_fills, st.cpu, st.evictions, hit_buf, st.bytes, st.wait_us / 1000.0);
++            };
++            log_tel("decode", stats_small);
++            log_tel("prefill", stats_large);
++        }
+         if (stats_copy.hits > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+         }

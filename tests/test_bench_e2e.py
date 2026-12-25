@@ -222,6 +222,37 @@ class BenchE2ETests(unittest.TestCase):
         self.assertTrue(bench.detect_truncation_from_log("stop processing: n_tokens = 100, truncated = 1"))
         self.assertTrue(bench.detect_truncation_from_log("warning: context shift triggered"))
 
+    def test_parse_moe_telemetry_and_mtp_stats(self):
+        log = (
+            "llama_moe_cache_telemetry: phase=decode accesses=1000 hits=750 misses=250 "
+            "gpu_fills=100 cpu_misses=150 evictions=80 hit_rate=75.00% bytes=1048576 wait_ms=12.345\n"
+            "llama_moe_cache_telemetry: phase=prefill accesses=0 hits=0 misses=0 "
+            "gpu_fills=0 cpu_misses=0 evictions=0 hit_rate=N/A bytes=0 wait_ms=0.000\n"
+            "1.06.853.796 I slot print_timing: id  0 | task 0 | draft acceptance = 0.75369 "
+            "(  153 accepted /   203 generated), mean len =  2.50\n"
+            "1.47.020.884 I slot print_timing: id  0 | task 1 | draft acceptance = 0.50000 "
+            "(  100 accepted /   200 generated), mean len =  2.00\n"
+        )
+        tel = bench.parse_moe_telemetry_from_log(log)
+        self.assertEqual(tel["decode"]["accesses"], 1000)
+        self.assertEqual(tel["decode"]["hits"] + tel["decode"]["misses"], 1000)
+        self.assertTrue(tel["decode"]["invariant_ok"])
+        self.assertEqual(tel["decode"]["hit_rate_pct"], 75.0)
+        self.assertEqual(tel["decode"]["evictions"], 80)
+        self.assertEqual(tel["decode"]["wait_ms"], 12.345)
+        self.assertIsNone(tel["prefill"]["hit_rate_pct"])
+        self.assertTrue(tel["prefill"]["invariant_ok"])
+
+        mtp = bench.parse_mtp_stats_from_log(log)
+        self.assertEqual(mtp["total_accepted"], 253)
+        self.assertEqual(mtp["total_generated"], 403)
+        self.assertAlmostEqual(mtp["acceptance_rate"], 253 / 403, places=4)
+        self.assertAlmostEqual(mtp["mean_len_avg"], 2.25, places=3)
+
+        empty_mtp = bench.parse_mtp_stats_from_log("no mtp lines")
+        self.assertIsNone(empty_mtp["acceptance_rate"])
+        self.assertIsNone(empty_mtp["mean_len_avg"])
+
     def test_finish_reason_and_multi_expected_answers(self):
         class MockSSEHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):

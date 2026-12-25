@@ -348,6 +348,68 @@ def detect_truncation_from_log(log_text: str) -> bool:
     )
 
 
+def parse_moe_telemetry_from_log(log_text: str) -> dict:
+    """Parse LLAMA_MOE_CACHE_STATS=1 telemetry lines into per-phase dicts."""
+    pattern = re.compile(
+        r"llama_moe_cache_telemetry:\s*phase=(\w+)\s+"
+        r"accesses=(\d+)\s+hits=(\d+)\s+misses=(\d+)\s+"
+        r"gpu_fills=(\d+)\s+cpu_misses=(\d+)\s+evictions=(\d+)\s+"
+        r"hit_rate=([0-9.]+%|N/A)\s+bytes=(\d+)\s+wait_ms=([0-9.]+)",
+        flags=re.IGNORECASE,
+    )
+    out: dict = {}
+    for m in pattern.finditer(log_text or ""):
+        phase = m.group(1).lower()
+        accesses = int(m.group(2))
+        hits = int(m.group(3))
+        misses = int(m.group(4))
+        gpu_fills = int(m.group(5))
+        cpu_misses = int(m.group(6))
+        evictions = int(m.group(7))
+        hr_raw = m.group(8)
+        hit_rate = None if (hr_raw.upper() == "N/A" or accesses == 0) else float(hr_raw.rstrip("%"))
+        out[phase] = {
+            "accesses": accesses,
+            "hits": hits,
+            "misses": misses,
+            "gpu_fills": gpu_fills,
+            "cpu_misses": cpu_misses,
+            "evictions": evictions,
+            "hit_rate_pct": hit_rate,
+            "bytes": int(m.group(9)),
+            "wait_ms": float(m.group(10)),
+            "invariant_ok": (hits + misses == accesses) and (gpu_fills + cpu_misses == misses),
+        }
+    return out
+
+
+def parse_mtp_stats_from_log(log_text: str) -> dict:
+    """Parse draft acceptance lines emitted by llama-server when MTP is enabled."""
+    pattern = re.compile(
+        r"draft acceptance\s*=\s*([0-9.]+)\s*\(\s*(\d+)\s*accepted\s*/\s*(\d+)\s*generated\),\s*mean len\s*=\s*([0-9.]+)",
+        flags=re.IGNORECASE,
+    )
+    samples = []
+    tot_acc = 0
+    tot_gen = 0
+    mean_lens = []
+    for m in pattern.finditer(log_text or ""):
+        acc = int(m.group(2))
+        gen = int(m.group(3))
+        ml = float(m.group(4))
+        samples.append({"rate": float(m.group(1)), "accepted": acc, "generated": gen, "mean_len": ml})
+        tot_acc += acc
+        tot_gen += gen
+        mean_lens.append(ml)
+    return {
+        "samples": samples,
+        "total_accepted": tot_acc,
+        "total_generated": tot_gen,
+        "acceptance_rate": round(tot_acc / tot_gen, 5) if tot_gen > 0 else None,
+        "mean_len_avg": round(sum(mean_lens) / len(mean_lens), 3) if mean_lens else None,
+    }
+
+
 def parse_placement_from_log(log_text: str) -> dict:
     """Extract GPU layer offload, active CUDA devices, MoE cache allocations, and prefill progress."""
     offload_lines = re.findall(r"(offloaded\s+\d+/\d+\s+layers[^\n]*)", log_text, flags=re.IGNORECASE)
@@ -378,6 +440,8 @@ def parse_placement_from_log(log_text: str) -> dict:
         "prefill_progress": prefill_progress,
         "last_processed_tokens": prefill_progress[-1]["n_tokens"] if prefill_progress else None,
         "truncation_detected": detect_truncation_from_log(log_text),
+        "moe_telemetry": parse_moe_telemetry_from_log(log_text),
+        "mtp_stats": parse_mtp_stats_from_log(log_text),
     }
 
 
