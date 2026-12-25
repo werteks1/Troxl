@@ -399,6 +399,145 @@ int main() {
         EXPECT_TRUE(kv_256k_q8q4 > kv_256k_q4q4);
     }
 
+    // 8. Step 4: Selection objectives, missing metric rejection, KV/workload filtering, and profile compatibility
+    {
+        engine::optimizer::TuneAttempt a;
+        a.attempt_index = 1;
+        a.candidate_name = "fast_decode";
+        a.config.cache_type_k = "q8_0";
+        a.config.cache_type_v = "q8_0";
+        a.metrics.ok = true;
+        a.metrics.workload_id = "protocol:16k_short";
+        a.metrics.warm_decode_tok_s = 60.0;
+        a.metrics.ttft_ms = 450.0;
+        a.metrics.has_ttft = true;
+        a.metrics.total_time_s = 40.0;
+        a.metrics.has_total_time = true;
+
+        engine::optimizer::TuneAttempt b;
+        b.attempt_index = 2;
+        b.candidate_name = "low_ttft";
+        b.config.cache_type_k = "q4_0";
+        b.config.cache_type_v = "q4_0";
+        b.metrics.ok = true;
+        b.metrics.workload_id = "protocol:16k_short";
+        b.metrics.warm_decode_tok_s = 45.0;
+        b.metrics.ttft_ms = 180.0;
+        b.metrics.has_ttft = true;
+        b.metrics.total_time_s = 22.0;
+        b.metrics.has_total_time = true;
+
+        engine::optimizer::TuneAttempt c_missing;
+        c_missing.attempt_index = 3;
+        c_missing.candidate_name = "missing_latency";
+        c_missing.config.cache_type_k = "q8_0";
+        c_missing.config.cache_type_v = "q8_0";
+        c_missing.metrics.ok = true;
+        c_missing.metrics.workload_id = "protocol:16k_short";
+        c_missing.metrics.warm_decode_tok_s = 50.0;
+        c_missing.metrics.has_ttft = false;
+        c_missing.metrics.ttft_ms = 0.0;
+        c_missing.metrics.has_total_time = false;
+        c_missing.metrics.total_time_s = 0.0;
+
+        engine::optimizer::TuneAttempt d_wrong_wl = b;
+        d_wrong_wl.attempt_index = 4;
+        d_wrong_wl.candidate_name = "wrong_workload";
+        d_wrong_wl.metrics.workload_id = "protocol:256k_short";
+        d_wrong_wl.metrics.ttft_ms = 50.0;
+
+        std::vector<engine::optimizer::TuneAttempt> atts = {a, b, c_missing, d_wrong_wl};
+
+        const auto perf_sel = engine::optimizer::AutoTuner::select_best(atts, "performance", "protocol:16k_short");
+        EXPECT_EQ(perf_sel.winner_index, 0);
+        EXPECT_EQ(perf_sel.runner_up_index, 2);
+        EXPECT_TRUE(perf_sel.rationale.find("fast_decode") != std::string::npos);
+
+        // Missing TTFT must NOT be treated as 0 ms; wrong workload must be excluded
+        const auto ttft_sel = engine::optimizer::AutoTuner::select_best(atts, "interactive", "protocol:16k_short");
+        EXPECT_EQ(ttft_sel.winner_index, 1);
+        EXPECT_EQ(ttft_sel.runner_up_index, 0);
+        EXPECT_TRUE(!atts[2].eligible);
+        EXPECT_TRUE(!atts[3].eligible);
+        EXPECT_TRUE(ttft_sel.rationale.find("low_ttft") != std::string::npos);
+
+        // Long-request total time picks b (22s vs 40s) and rejects missing total_time_s
+        const auto long_sel = engine::optimizer::AutoTuner::select_best(atts, "long-request", "protocol:16k_short");
+        EXPECT_EQ(long_sel.winner_index, 1);
+        EXPECT_TRUE(!atts[2].eligible);
+
+        // Minimum KV quality filter rejects q4_0/q4_0 when q8_0/q8_0 (rank 3) is required
+        const auto kv_sel = engine::optimizer::AutoTuner::select_best(atts, "interactive", "protocol:16k_short", 3);
+        EXPECT_EQ(kv_sel.winner_index, 0);
+
+        // Profile compatibility: 2-GPU profile fails when 2nd GPU is removed, PCIe link changes, or commit changes
+        engine::hardware::GpuInfo gpu2;
+        gpu2.index = 1;
+        gpu2.name = "NVIDIA GeForce GTX 1660 Ti";
+        gpu2.uuid = "GPU-1660ti-test-uuid";
+        gpu2.total_vram_bytes = 6144ULL * kMiB;
+        gpu2.free_vram_bytes = 5900ULL * kMiB;
+        gpu2.pcie_gen = 3;
+        gpu2.pcie_width = 1;
+
+        engine::hardware::GpuInfo gpu1_link = gpu;
+        gpu1_link.pcie_gen = 3;
+        gpu1_link.pcie_width = 16;
+
+        engine::optimizer::SavedProfile two_gpu_prof;
+        two_gpu_prof.schema_version = 2;
+        two_gpu_prof.model_path = "/models/Qwen4-35B-A3B.gguf";
+        two_gpu_prof.model_id = engine::optimizer::AutoTuner::make_model_id(two_gpu_prof.model_path, meta);
+        two_gpu_prof.model_arch = meta.architecture;
+        two_gpu_prof.llama_commit = "5dc06f60";
+        two_gpu_prof.context_size = 16384;
+        two_gpu_prof.goal = "performance";
+        two_gpu_prof.cache_type_k = "q8_0";
+        two_gpu_prof.cache_type_v = "q8_0";
+        two_gpu_prof.devices = {
+            {gpu1_link.uuid, "", gpu1_link.name, 3, 16},
+            {gpu2.uuid, "", gpu2.name, 3, 1},
+        };
+        two_gpu_prof.profile_key = engine::optimizer::AutoTuner::make_profile_key(
+            two_gpu_prof.model_path, meta, {gpu1_link, gpu2}, 16384, "performance", "5dc06f60", "q8_0", "q8_0");
+
+        EXPECT_TRUE(engine::optimizer::AutoTuner::check_profile_compatibility(
+            two_gpu_prof, two_gpu_prof.model_path, meta, {gpu1_link, gpu2}, "5dc06f60", 16384, "performance", "q8_0", "q8_0").compatible);
+
+        const auto removed_gpu2 = engine::optimizer::AutoTuner::check_profile_compatibility(
+            two_gpu_prof, two_gpu_prof.model_path, meta, {gpu1_link}, "5dc06f60", 16384, "performance");
+        EXPECT_TRUE(!removed_gpu2.compatible);
+        EXPECT_TRUE(!removed_gpu2.mismatches.empty());
+
+        engine::hardware::GpuInfo degraded_link = gpu1_link;
+        degraded_link.pcie_width = 1;
+        EXPECT_TRUE(!engine::optimizer::AutoTuner::check_profile_compatibility(
+            two_gpu_prof, two_gpu_prof.model_path, meta, {degraded_link, gpu2}, "5dc06f60", 16384, "performance").compatible);
+
+        EXPECT_TRUE(!engine::optimizer::AutoTuner::check_profile_compatibility(
+            two_gpu_prof, two_gpu_prof.model_path, meta, {gpu1_link, gpu2}, "deadbeef", 16384, "performance").compatible);
+
+        // Save/load schema_version 2 and backward-load schema_version 1 JSON
+        const auto compat_dir = std::filesystem::temp_directory_path() / "troxl_test_compat_v1v2";
+        std::filesystem::remove_all(compat_dir);
+        engine::optimizer::AutoTuner::save_profile(compat_dir.string(), two_gpu_prof);
+        const auto loaded_v2 = engine::optimizer::AutoTuner::load_profile(compat_dir.string(), two_gpu_prof.profile_key);
+        EXPECT_TRUE(loaded_v2.has_value());
+        EXPECT_EQ(loaded_v2->schema_version, 2);
+        EXPECT_EQ(loaded_v2->devices.size(), 2U);
+
+        {
+            std::ofstream v1_out(compat_dir / "legacy_v1.json");
+            v1_out << R"({"schema_version":1,"profile_key":"legacy_v1","model_path":"/models/Qwen4-35B-A3B.gguf","model_arch":"qwen4exp","gpu_uuid":"GPU-af5e17e1-874d-8791-4460-c100728b4490","llama_commit":"5dc06f60","context_size":16384,"goal":"performance","config":{"cache_type_k":"q8_0","cache_type_v":"q8_0"},"metrics":{"ok":true,"warm_decode_tok_s":52.0}})";
+        }
+        const auto loaded_v1 = engine::optimizer::AutoTuner::load_profile(compat_dir.string(), "legacy_v1");
+        EXPECT_TRUE(loaded_v1.has_value());
+        EXPECT_EQ(loaded_v1->schema_version, 1);
+        EXPECT_EQ(loaded_v1->devices.size(), 1U);
+        EXPECT_EQ(loaded_v1->cache_type_k, "q8_0");
+        std::filesystem::remove_all(compat_dir);
+    }
+
     std::cout << "test_planner PASSED\n";
     return 0;
 }

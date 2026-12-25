@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <unordered_set>
 
@@ -310,26 +311,365 @@ std::string write_attempt_journal(const TuneReport& report, const TuneOptions& o
     return "";
 }
 
+std::string fnv1a_hex12(const std::string& data) {
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char c : data) {
+        hash ^= static_cast<std::uint64_t>(c);
+        hash *= 1099511628211ULL;
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setw(12) << std::setfill('0') << (hash & 0xFFFFFFFFFFFFULL);
+    return oss.str();
+}
+
+int single_kv_rank(const std::string& t) {
+    std::string low;
+    low.reserve(t.size());
+    for (char c : t) {
+        low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (low == "f32") return 5;
+    if (low == "f16" || low == "bf16") return 4;
+    if (low == "q8_0") return 3;
+    if (low == "q5_0" || low == "q5_1") return 2;
+    if (low == "q4_0" || low == "q4_1") return 1;
+    return 0;
+}
+
+std::string normalize_goal(const std::string& goal) {
+    std::string low;
+    low.reserve(goal.size());
+    for (char c : goal) {
+        low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (low == "warm-decode" || low == "decode") return "performance";
+    if (low == "ttft") return "interactive";
+    if (low == "long-request") return "long-context";
+    return low;
+}
+
+std::string fmt_metric(double v, int prec = 2) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+}
+
+std::vector<ProfileDeviceFingerprint> build_canonical_fingerprints(
+    const std::vector<hardware::GpuInfo>& gpus) {
+    std::vector<ProfileDeviceFingerprint> fps;
+    fps.reserve(gpus.size());
+    for (const auto& g : gpus) {
+        ProfileDeviceFingerprint fp;
+        fp.uuid = g.uuid;
+        fp.name = g.name;
+        fp.pcie_gen = g.pcie_gen;
+        fp.pcie_width = g.pcie_width;
+        fps.push_back(std::move(fp));
+    }
+    std::sort(fps.begin(), fps.end(), [](const auto& a, const auto& b) {
+        if (a.uuid != b.uuid) return a.uuid < b.uuid;
+        if (a.pci_bus_id != b.pci_bus_id) return a.pci_bus_id < b.pci_bus_id;
+        return a.name < b.name;
+    });
+    return fps;
+}
+
 } // namespace
+
+int AutoTuner::kv_quality_rank(const std::string& type_k, const std::string& type_v) {
+    const int rk = single_kv_rank(type_k);
+    const int rv = single_kv_rank(type_v);
+    if (rk == 0 || rv == 0) return 0;
+    if (rk == 5 && rv == 5) return 5;
+    if (rk >= 4 && rv >= 4) return 4;
+    if (rk >= 3 && rv >= 3) return 3;
+    if ((rk >= 2 && rv >= 2) || (std::max(rk, rv) >= 3 && std::min(rk, rv) >= 1)) return 2;
+    if (rk >= 1 && rv >= 1) return 1;
+    return 0;
+}
+
+std::string AutoTuner::make_model_id(const std::string& model_path,
+                                     const model::ModelMetadata& meta) {
+    const std::string fname = std::filesystem::path(model_path).filename().string();
+    return fname + "|" + std::to_string(meta.total_tensor_bytes) + "|" + std::to_string(meta.block_count);
+}
 
 std::string AutoTuner::make_profile_key(const std::string& model_path,
                                         const model::ModelMetadata& meta,
                                         const std::vector<hardware::GpuInfo>& gpus,
                                         std::uint64_t context_size,
-                                        const std::string& goal) {
+                                        const std::string& goal,
+                                        const std::string& llama_commit,
+                                        const std::string& cache_type_k,
+                                        const std::string& cache_type_v) {
     const std::string stem = std::filesystem::path(model_path).stem().string();
     const std::string arch = meta.architecture.empty() ? "unknown" : meta.architecture;
+    const auto fps = build_canonical_fingerprints(gpus);
+
     std::string gpu_tag = "cpu";
-    if (!gpus.empty()) {
-        if (!gpus.front().uuid.empty()) {
-            const auto& u = gpus.front().uuid;
-            gpu_tag = u.size() > 12 ? u.substr(0, 12) : u;
+    if (!fps.empty()) {
+        if (!fps.front().uuid.empty()) {
+            gpu_tag = fps.front().uuid.size() > 12 ? fps.front().uuid.substr(0, 12) : fps.front().uuid;
         } else {
-            gpu_tag = gpus.front().name;
+            gpu_tag = fps.front().name;
+        }
+        if (fps.size() > 1) {
+            gpu_tag += "_" + std::to_string(fps.size()) + "gpu";
         }
     }
+
+    std::ostringstream fp_str;
+    fp_str << make_model_id(model_path, meta) << "|" << arch << "|" << llama_commit << "|";
+    for (const auto& fp : fps) {
+        fp_str << fp.uuid << "@" << fp.pci_bus_id << ":" << fp.pcie_gen << "x" << fp.pcie_width << ";";
+    }
+    fp_str << "|" << context_size << "|" << normalize_goal(goal)
+           << "|" << cache_type_k << "/" << cache_type_v;
+
     const std::string ctx_tag = std::to_string(context_size / 1024) + "k";
-    return sanitize_id(arch + "_" + stem.substr(0, 28) + "_" + gpu_tag + "_" + ctx_tag + "_" + goal);
+    return sanitize_id(arch + "_" + stem.substr(0, 24) + "_" + gpu_tag + "_" + ctx_tag + "_" +
+                       normalize_goal(goal) + "_" + fnv1a_hex12(fp_str.str()));
+}
+
+SelectionResult AutoTuner::select_best(std::vector<TuneAttempt>& attempts,
+                                       const std::string& goal,
+                                       const std::string& required_workload_id,
+                                       int min_kv_rank) {
+    SelectionResult sel;
+    const std::string norm_goal = normalize_goal(goal);
+
+    std::vector<int> eligible_indices;
+    double max_warm = 0.0;
+    double min_ttft = 0.0;
+
+    for (std::size_t i = 0; i < attempts.size(); ++i) {
+        auto& att = attempts[i];
+        att.eligible = false;
+        att.score = 0.0;
+
+        if (!att.metrics.ok) {
+            if (att.reject_reason.empty()) {
+                att.reject_reason = att.metrics.error.empty()
+                                        ? error_category_to_string(att.metrics.error_category)
+                                        : att.metrics.error;
+            }
+            continue;
+        }
+        if (!required_workload_id.empty() && !att.metrics.workload_id.empty() &&
+            att.metrics.workload_id != required_workload_id) {
+            att.reject_reason = "workload mismatch (" + att.metrics.workload_id + " != " +
+                                required_workload_id + ")";
+            continue;
+        }
+        if (min_kv_rank > 0) {
+            const std::string tk =
+                !att.metrics.cache_type_k.empty() ? att.metrics.cache_type_k : att.config.cache_type_k;
+            const std::string tv =
+                !att.metrics.cache_type_v.empty() ? att.metrics.cache_type_v : att.config.cache_type_v;
+            if (kv_quality_rank(tk, tv) < min_kv_rank) {
+                att.reject_reason = "KV cache quality below minimum (" + tk + "/" + tv + ")";
+                continue;
+            }
+        }
+
+        if (norm_goal == "performance") {
+            if (att.metrics.warm_decode_tok_s <= 0.0) {
+                att.reject_reason = "missing warm_decode_tok_s";
+                continue;
+            }
+        } else if (norm_goal == "interactive") {
+            if (!att.metrics.has_ttft || att.metrics.ttft_ms <= 0.0) {
+                att.reject_reason = "missing TTFT metric";
+                continue;
+            }
+        } else if (norm_goal == "long-context") {
+            if (!att.metrics.has_total_time || att.metrics.total_time_s <= 0.0) {
+                att.reject_reason = "missing total_time_s metric";
+                continue;
+            }
+        } else if (norm_goal == "balanced") {
+            if (att.metrics.warm_decode_tok_s <= 0.0 || !att.metrics.has_ttft || att.metrics.ttft_ms <= 0.0) {
+                att.reject_reason = "missing warm_decode_tok_s or TTFT for balanced objective";
+                continue;
+            }
+            max_warm = std::max(max_warm, att.metrics.warm_decode_tok_s);
+            if (min_ttft == 0.0 || att.metrics.ttft_ms < min_ttft) {
+                min_ttft = att.metrics.ttft_ms;
+            }
+        } else {
+            if (att.metrics.warm_decode_tok_s <= 0.0) {
+                att.reject_reason = "missing warm_decode_tok_s";
+                continue;
+            }
+        }
+
+        att.eligible = true;
+        att.reject_reason.clear();
+        eligible_indices.push_back(static_cast<int>(i));
+    }
+
+    if (eligible_indices.empty()) {
+        sel.rationale = "no eligible successful candidates for goal '" + goal + "'";
+        return sel;
+    }
+
+    for (int idx : eligible_indices) {
+        auto& att = attempts[static_cast<std::size_t>(idx)];
+        if (norm_goal == "interactive") {
+            att.score = (1000000.0 / att.metrics.ttft_ms) + att.metrics.warm_decode_tok_s * 1e-6;
+        } else if (norm_goal == "long-context") {
+            att.score = (1000000.0 / att.metrics.total_time_s) + att.metrics.warm_decode_tok_s * 1e-6;
+        } else if (norm_goal == "balanced") {
+            const double w_norm = max_warm > 0.0 ? (att.metrics.warm_decode_tok_s / max_warm) : 0.0;
+            const double t_norm = att.metrics.ttft_ms > 0.0 ? (min_ttft / att.metrics.ttft_ms) : 0.0;
+            att.score = 0.5 * w_norm + 0.5 * t_norm;
+        } else {
+            att.score = att.metrics.warm_decode_tok_s;
+        }
+    }
+
+    std::sort(eligible_indices.begin(), eligible_indices.end(), [&](int a, int b) {
+        const auto& aa = attempts[static_cast<std::size_t>(a)];
+        const auto& bb = attempts[static_cast<std::size_t>(b)];
+        if (aa.score != bb.score) return aa.score > bb.score;
+        return aa.attempt_index < bb.attempt_index;
+    });
+
+    sel.winner_index = eligible_indices[0];
+    if (eligible_indices.size() >= 2) {
+        sel.runner_up_index = eligible_indices[1];
+    }
+
+    const auto& w = attempts[static_cast<std::size_t>(sel.winner_index)];
+    std::ostringstream rat;
+    if (norm_goal == "interactive") {
+        rat << w.candidate_name << " won on interactive TTFT (" << fmt_metric(w.metrics.ttft_ms, 1) << " ms)";
+        if (sel.runner_up_index >= 0) {
+            const auto& r = attempts[static_cast<std::size_t>(sel.runner_up_index)];
+            rat << " vs " << r.candidate_name << " (" << fmt_metric(r.metrics.ttft_ms, 1) << " ms)";
+        }
+    } else if (norm_goal == "long-context") {
+        rat << w.candidate_name << " won on total scenario time (" << fmt_metric(w.metrics.total_time_s, 3) << " s)";
+        if (sel.runner_up_index >= 0) {
+            const auto& r = attempts[static_cast<std::size_t>(sel.runner_up_index)];
+            rat << " vs " << r.candidate_name << " (" << fmt_metric(r.metrics.total_time_s, 3) << " s)";
+        }
+    } else if (norm_goal == "balanced") {
+        rat << w.candidate_name << " won on balanced score (" << fmt_metric(w.score, 3)
+            << ": " << fmt_metric(w.metrics.warm_decode_tok_s, 2) << " tok/s, "
+            << fmt_metric(w.metrics.ttft_ms, 1) << " ms TTFT)";
+        if (sel.runner_up_index >= 0) {
+            const auto& r = attempts[static_cast<std::size_t>(sel.runner_up_index)];
+            rat << " vs " << r.candidate_name << " (" << fmt_metric(r.score, 3) << ")";
+        }
+    } else {
+        rat << w.candidate_name << " won on warm decode (" << fmt_metric(w.metrics.warm_decode_tok_s, 2) << " tok/s)";
+        if (sel.runner_up_index >= 0) {
+            const auto& r = attempts[static_cast<std::size_t>(sel.runner_up_index)];
+            rat << " vs " << r.candidate_name << " (" << fmt_metric(r.metrics.warm_decode_tok_s, 2) << " tok/s)";
+        }
+    }
+    sel.rationale = rat.str();
+    return sel;
+}
+
+CompatibilityResult AutoTuner::check_profile_compatibility(
+    const SavedProfile& profile,
+    const std::string& model_path,
+    const model::ModelMetadata& meta,
+    const std::vector<hardware::GpuInfo>& current_gpus,
+    const std::string& current_llama_commit,
+    std::uint64_t context_size,
+    const std::string& goal,
+    const std::string& req_cache_k,
+    const std::string& req_cache_v) {
+    CompatibilityResult res;
+
+    if (!profile.model_arch.empty() && !meta.architecture.empty() &&
+        profile.model_arch != meta.architecture) {
+        res.mismatches.push_back("model architecture mismatch: saved=" + profile.model_arch +
+                                 ", current=" + meta.architecture);
+    }
+    const std::string cur_model_id = make_model_id(model_path, meta);
+    if (!profile.model_id.empty() && profile.model_id != cur_model_id) {
+        res.mismatches.push_back("model identity mismatch: saved=" + profile.model_id +
+                                 ", current=" + cur_model_id);
+    } else if (profile.model_id.empty() && !profile.model_path.empty() && !model_path.empty()) {
+        const auto saved_fn = std::filesystem::path(profile.model_path).filename().string();
+        const auto cur_fn = std::filesystem::path(model_path).filename().string();
+        if (saved_fn != cur_fn) {
+            res.mismatches.push_back("model file mismatch: saved=" + saved_fn + ", current=" + cur_fn);
+        }
+    }
+
+    if (!profile.llama_commit.empty() && !current_llama_commit.empty() &&
+        profile.llama_commit != current_llama_commit) {
+        res.mismatches.push_back("backend llama.cpp commit mismatch: saved=" + profile.llama_commit +
+                                 ", current=" + current_llama_commit);
+    }
+
+    if (profile.context_size != context_size) {
+        res.mismatches.push_back("context_size mismatch: saved=" + std::to_string(profile.context_size) +
+                                 ", requested=" + std::to_string(context_size));
+    }
+
+    if (normalize_goal(profile.goal) != normalize_goal(goal)) {
+        res.mismatches.push_back("goal mismatch: saved=" + profile.goal + ", requested=" + goal);
+    }
+
+    const std::string saved_k = !profile.cache_type_k.empty() ? profile.cache_type_k : profile.config.cache_type_k;
+    const std::string saved_v = !profile.cache_type_v.empty() ? profile.cache_type_v : profile.config.cache_type_v;
+    if (!req_cache_k.empty() && saved_k != req_cache_k) {
+        res.mismatches.push_back("cache_type_k mismatch: saved=" + saved_k + ", requested=" + req_cache_k);
+    }
+    if (!req_cache_v.empty() && saved_v != req_cache_v) {
+        res.mismatches.push_back("cache_type_v mismatch: saved=" + saved_v + ", requested=" + req_cache_v);
+    }
+
+    // Verify all devices recorded in the profile are still present and have compatible PCIe links.
+    std::vector<ProfileDeviceFingerprint> required_devs = profile.devices;
+    if (required_devs.empty() && !profile.gpu_uuid.empty() && profile.gpu_uuid != "cpu") {
+        ProfileDeviceFingerprint fp;
+        fp.uuid = profile.gpu_uuid;
+        required_devs.push_back(std::move(fp));
+    }
+
+    for (const auto& req_dev : required_devs) {
+        const hardware::GpuInfo* match = nullptr;
+        for (const auto& g : current_gpus) {
+            if (!req_dev.uuid.empty() && g.uuid == req_dev.uuid) {
+                match = &g;
+                break;
+            }
+            if (req_dev.uuid.empty() && !req_dev.name.empty() && g.name == req_dev.name) {
+                match = &g;
+                break;
+            }
+        }
+        if (!match) {
+            res.mismatches.push_back("required GPU missing: " +
+                                     (!req_dev.uuid.empty() ? req_dev.uuid : req_dev.name));
+            continue;
+        }
+        if (req_dev.pcie_gen > 0 && match->pcie_gen > 0 && req_dev.pcie_gen != match->pcie_gen) {
+            res.mismatches.push_back("GPU " + req_dev.uuid + " PCIe gen changed: saved=Gen" +
+                                     std::to_string(req_dev.pcie_gen) + ", current=Gen" +
+                                     std::to_string(match->pcie_gen));
+        }
+        if (req_dev.pcie_width > 0 && match->pcie_width > 0 && req_dev.pcie_width != match->pcie_width) {
+            res.mismatches.push_back("GPU " + req_dev.uuid + " PCIe width changed: saved=x" +
+                                     std::to_string(req_dev.pcie_width) + ", current=x" +
+                                     std::to_string(match->pcie_width));
+        }
+    }
+
+    if (required_devs.empty() && !current_gpus.empty()) {
+        // CPU-only profile should not silently mask newly installed GPU hardware.
+        res.mismatches.push_back("saved profile targets CPU-only, but CUDA GPU(s) are now present");
+    }
+
+    res.compatible = res.mismatches.empty();
+    return res;
 }
 
 std::optional<SavedProfile> AutoTuner::load_profile(const std::string& profiles_dir,
@@ -342,23 +682,66 @@ std::optional<SavedProfile> AutoTuner::load_profile(const std::string& profiles_
     try {
         const auto j = nlohmann::json::parse(in);
         SavedProfile p;
+        p.schema_version = j.value("schema_version", 1);
         p.profile_key = j.value("profile_key", profile_key);
         p.model_path = j.value("model_path", "");
+        p.model_id = j.value("model_id", "");
         p.model_arch = j.value("model_arch", "");
         p.gpu_uuid = j.value("gpu_uuid", "");
         p.llama_commit = j.value("llama_commit", "");
         p.context_size = j.value("context_size", 16384ULL);
         p.goal = j.value("goal", "performance");
+        p.cache_type_k = j.value("cache_type_k", "");
+        p.cache_type_v = j.value("cache_type_v", "");
+        p.runner_up_name = j.value("runner_up_name", "");
+        p.selection_reason = j.value("selection_reason", "");
+
+        if (j.contains("devices") && j["devices"].is_array()) {
+            for (const auto& dj : j["devices"]) {
+                if (!dj.is_object()) continue;
+                ProfileDeviceFingerprint fp;
+                fp.uuid = dj.value("uuid", "");
+                fp.pci_bus_id = dj.value("pci_bus_id", "");
+                fp.name = dj.value("name", "");
+                fp.pcie_gen = dj.value("pcie_gen", 0);
+                fp.pcie_width = dj.value("pcie_width", 0);
+                p.devices.push_back(std::move(fp));
+            }
+        } else if (!p.gpu_uuid.empty() && p.gpu_uuid != "cpu") {
+            ProfileDeviceFingerprint fp;
+            fp.uuid = p.gpu_uuid;
+            p.devices.push_back(std::move(fp));
+        }
+
         if (j.contains("config")) {
             p.config = scheduler::PlacementConfig::from_json(j["config"]);
         }
+        if (p.cache_type_k.empty()) p.cache_type_k = p.config.cache_type_k;
+        if (p.cache_type_v.empty()) p.cache_type_v = p.config.cache_type_v;
+
         if (j.contains("metrics") && j["metrics"].is_object()) {
             const auto& mj = j["metrics"];
             p.metrics.ok = mj.value("ok", false);
             p.metrics.cold_decode_tok_s = mj.value("cold_decode_tok_s", 0.0);
             p.metrics.warm_decode_tok_s = mj.value("warm_decode_tok_s", 0.0);
             p.metrics.prompt_tok_s = mj.value("prompt_tok_s", 0.0);
+            if (mj.contains("ttft_ms") && mj["ttft_ms"].is_number()) {
+                p.metrics.ttft_ms = mj["ttft_ms"].get<double>();
+                p.metrics.has_ttft = true;
+            }
+            if (mj.contains("total_time_s") && mj["total_time_s"].is_number()) {
+                p.metrics.total_time_s = mj["total_time_s"].get<double>();
+                p.metrics.has_total_time = true;
+            }
             p.metrics.vram_used_mib = mj.value("vram_used_mib", 0);
+            p.metrics.peak_ram_mib = mj.value("peak_ram_mib", 0);
+            if (mj.contains("peak_vram_by_gpu_mib") && mj["peak_vram_by_gpu_mib"].is_array()) {
+                for (const auto& v : mj["peak_vram_by_gpu_mib"]) {
+                    if (v.is_number_integer()) {
+                        p.metrics.peak_vram_by_gpu_mib.push_back(v.get<int>());
+                    }
+                }
+            }
         }
         return p;
     } catch (const std::exception& e) {
@@ -372,22 +755,43 @@ std::string AutoTuner::save_profile(const std::string& profiles_dir,
     std::filesystem::create_directories(profiles_dir);
     const auto path = std::filesystem::path(profiles_dir) / (profile.profile_key + ".json");
 
+    nlohmann::json devs_json = nlohmann::json::array();
+    for (const auto& fp : profile.devices) {
+        devs_json.push_back({
+            {"uuid", fp.uuid},
+            {"pci_bus_id", fp.pci_bus_id},
+            {"name", fp.name},
+            {"pcie_gen", fp.pcie_gen},
+            {"pcie_width", fp.pcie_width},
+        });
+    }
+
     nlohmann::json j = {
-        {"schema_version", 1},
+        {"schema_version", 2},
         {"profile_key", profile.profile_key},
         {"model_path", profile.model_path},
+        {"model_id", profile.model_id},
         {"model_arch", profile.model_arch},
         {"gpu_uuid", profile.gpu_uuid},
+        {"devices", devs_json},
         {"llama_commit", profile.llama_commit},
         {"context_size", profile.context_size},
         {"goal", profile.goal},
+        {"cache_type_k", profile.cache_type_k.empty() ? profile.config.cache_type_k : profile.cache_type_k},
+        {"cache_type_v", profile.cache_type_v.empty() ? profile.config.cache_type_v : profile.cache_type_v},
+        {"runner_up_name", profile.runner_up_name},
+        {"selection_reason", profile.selection_reason},
         {"config", profile.config.to_json()},
         {"metrics", {
             {"ok", profile.metrics.ok},
             {"cold_decode_tok_s", profile.metrics.cold_decode_tok_s},
             {"warm_decode_tok_s", profile.metrics.warm_decode_tok_s},
             {"prompt_tok_s", profile.metrics.prompt_tok_s},
+            {"ttft_ms", profile.metrics.has_ttft ? nlohmann::json(profile.metrics.ttft_ms) : nlohmann::json(nullptr)},
+            {"total_time_s", profile.metrics.has_total_time ? nlohmann::json(profile.metrics.total_time_s) : nlohmann::json(nullptr)},
             {"vram_used_mib", profile.metrics.vram_used_mib},
+            {"peak_vram_by_gpu_mib", profile.metrics.peak_vram_by_gpu_mib},
+            {"peak_ram_mib", profile.metrics.peak_ram_mib},
         }},
     };
 
@@ -413,14 +817,18 @@ TuneReport AutoTuner::tune_with_runner(const std::string& model_path,
     const auto plan_res =
         scheduler::PlacementPlanner::plan(meta, gpus, cpu, opts.context_size, opts.goal, popts);
     const auto& candidates = plan_res.candidates;
+    const std::string llama_commit = read_llama_commit(opts.results_dir);
 
     TuneReport report;
     SavedProfile& best = report.best;
-    best.profile_key = make_profile_key(model_path, meta, gpus, opts.context_size, opts.goal);
+    best.schema_version = 2;
+    best.profile_key = make_profile_key(model_path, meta, gpus, opts.context_size, opts.goal, llama_commit);
     best.model_path = model_path;
+    best.model_id = make_model_id(model_path, meta);
     best.model_arch = meta.architecture;
     best.gpu_uuid = gpus.empty() ? "cpu" : gpus.front().uuid;
-    best.llama_commit = read_llama_commit(opts.results_dir);
+    best.devices = build_canonical_fingerprints(gpus);
+    best.llama_commit = llama_commit;
     best.context_size = opts.context_size;
     best.goal = opts.goal;
 
@@ -436,6 +844,8 @@ TuneReport AutoTuner::tune_with_runner(const std::string& model_path,
     }
 
     best.config = candidates.front();
+    best.cache_type_k = best.config.cache_type_k;
+    best.cache_type_v = best.config.cache_type_v;
     if (opts.dry_run) {
         return report;
     }
@@ -443,7 +853,6 @@ TuneReport AutoTuner::tune_with_runner(const std::string& model_path,
     const int limit = std::min<int>(std::max(0, opts.max_candidates), static_cast<int>(candidates.size()));
     std::unordered_set<std::string> tried_signatures;
     int attempt_counter = 0;
-    double best_score = -1.0;
     TuneMetrics last_failure;
     bool saw_failure = false;
 
@@ -457,15 +866,9 @@ TuneReport AutoTuner::tune_with_runner(const std::string& model_path,
         att.config_signature = cfg.canonical_signature();
         att.config = cfg;
         att.metrics = m;
-        if (m.ok && m.warm_decode_tok_s > 0.0) {
-            att.eligible = true;
-            att.score = m.warm_decode_tok_s;
-            if (att.score > best_score) {
-                best_score = att.score;
-                best.config = cfg;
-                best.metrics = m;
-            }
-        } else {
+        if (att.metrics.cache_type_k.empty()) att.metrics.cache_type_k = cfg.cache_type_k;
+        if (att.metrics.cache_type_v.empty()) att.metrics.cache_type_v = cfg.cache_type_v;
+        if (!m.ok) {
             att.eligible = false;
             att.reject_reason = m.error.empty() ? error_category_to_string(m.error_category) : m.error;
             last_failure = m;
@@ -521,19 +924,35 @@ TuneReport AutoTuner::tune_with_runner(const std::string& model_path,
         }
     }
 
-    if (!best.metrics.ok) {
+    const auto sel = select_best(report.attempts, opts.goal, opts.required_workload_id, opts.min_kv_quality);
+    report.selection_reason = sel.rationale;
+    if (sel.runner_up_index >= 0) {
+        report.runner_up_name = report.attempts[static_cast<std::size_t>(sel.runner_up_index)].candidate_name;
+    }
+
+    if (sel.winner_index < 0) {
+        best.metrics.ok = false;
         best.metrics.error_category = saw_failure ? last_failure.error_category : ErrorCategory::Unknown;
         best.metrics.exit_code = saw_failure ? last_failure.exit_code : 1;
-        best.metrics.error = "All " + std::to_string(report.attempts.size()) + " attempt(s) failed; last=[" +
+        best.metrics.error = "All " + std::to_string(report.attempts.size()) + " attempt(s) failed or ineligible (" +
+                             sel.rationale + "); last=[" +
                              error_category_to_string(best.metrics.error_category) + "] " +
                              (saw_failure ? last_failure.error : "no candidate executed");
         report.attempt_log_path = write_attempt_journal(report, opts);
         return report;
     }
 
+    const auto& winner = report.attempts[static_cast<std::size_t>(sel.winner_index)];
+    best.config = winner.config;
+    best.metrics = winner.metrics;
+    best.cache_type_k = winner.config.cache_type_k;
+    best.cache_type_v = winner.config.cache_type_v;
+    best.runner_up_name = report.runner_up_name;
+    best.selection_reason = report.selection_reason;
+
     report.attempt_log_path = write_attempt_journal(report, opts);
     const auto saved_path = save_profile(opts.profiles_dir, best);
-    spdlog::info("Saved winning profile to {}", saved_path);
+    spdlog::info("Saved winning profile to {} ({})", saved_path, report.selection_reason);
     return report;
 }
 

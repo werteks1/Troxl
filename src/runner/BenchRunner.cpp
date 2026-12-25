@@ -74,6 +74,7 @@ BenchResult BenchRunner::run(const std::string& model_path,
     if (!pipe) {
         spdlog::error("Failed to launch llama-bench via popen.");
         result.exit_code = -1;
+        result.error = "Failed to launch llama-bench via popen";
         return result;
     }
 
@@ -126,10 +127,17 @@ BenchResult BenchRunner::run(const std::string& model_path,
         }
     } catch (const std::exception& e) {
         spdlog::warn("Failed to parse llama-bench JSON output: {}", e.what());
+        result.error = std::string("Failed to parse llama-bench JSON output: ") + e.what();
         std::ofstream out(out_path);
         if (out.is_open()) {
             out << result.raw_output;
         }
+    }
+
+    if (result.exit_code != 0 && result.error.empty()) {
+        result.error = "llama-bench exited with code " + std::to_string(result.exit_code);
+    } else if (result.rows.empty() && result.error.empty()) {
+        result.error = "llama-bench returned no benchmark rows";
     }
 
     return result;

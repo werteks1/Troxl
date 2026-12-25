@@ -13,6 +13,7 @@
 #include <spdlog/spdlog.h>
 
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -182,7 +183,10 @@ int cmd_bench(const std::string& model_path,
                       << std::setw(12) << r.stddev_ts << "\n";
         }
     }
-    return res.exit_code == 0 ? 0 : 1;
+    if (!res.error.empty()) {
+        std::cout << "Error:     " << res.error << "\n";
+    }
+    return res.ok() ? 0 : 1;
 }
 
 int cmd_plan(const std::string& model_path,
@@ -313,6 +317,12 @@ int cmd_tune(const std::string& model_path, const engine::optimizer::TuneOptions
         std::cout << "Profile Key: " << best.profile_key << "\n";
         std::cout << "Winner:      " << (best.metrics.ok || opts.dry_run ? best.config.name : "(none)")
                   << " (" << best.config.strategy << ")\n";
+        if (!report.runner_up_name.empty()) {
+            std::cout << "Runner-up:   " << report.runner_up_name << "\n";
+        }
+        if (!report.selection_reason.empty()) {
+            std::cout << "Rationale:   " << report.selection_reason << "\n";
+        }
         if (opts.dry_run) {
             std::cout << "Dry-run:     yes (no benchmarks executed)\n";
         } else if (best.metrics.ok) {
@@ -322,7 +332,13 @@ int cmd_tune(const std::string& model_path, const engine::optimizer::TuneOptions
             if (opts.prompt_file.empty()) {
                 std::cout << "Cold Decode: " << best.metrics.cold_decode_tok_s << " tok/s\n";
             }
-            std::cout << "Prompt:      " << best.metrics.prompt_tok_s << " tok/s\n";
+            if (best.metrics.has_ttft) {
+                std::cout << "TTFT:        " << std::setprecision(1) << best.metrics.ttft_ms << " ms\n";
+            }
+            if (best.metrics.has_total_time) {
+                std::cout << "Total Time:  " << std::setprecision(3) << best.metrics.total_time_s << " s\n";
+            }
+            std::cout << std::setprecision(2) << "Prompt:      " << best.metrics.prompt_tok_s << " tok/s\n";
             std::cout << "VRAM Used:   " << best.metrics.vram_used_mib << " MiB\n";
         } else {
             std::cout << "Status:      FAILED ["
@@ -354,18 +370,39 @@ int cmd_run(const std::string& model_path,
         const auto gpus = engine::hardware::GPUDiscovery::discover();
         const auto meta = engine::model::ModelInspector::inspect(model_path);
 
+        std::string cur_commit;
+        {
+            std::ifstream cin("results/llama_commit.txt");
+            if (cin.is_open() && std::getline(cin, cur_commit)) {
+                while (!cur_commit.empty() && (cur_commit.back() == '\r' || cur_commit.back() == '\n' || cur_commit.back() == ' ')) {
+                    cur_commit.pop_back();
+                }
+            }
+        }
         const std::string key =
-            engine::optimizer::AutoTuner::make_profile_key(model_path, meta, gpus, ctx, profile_goal);
+            engine::optimizer::AutoTuner::make_profile_key(model_path, meta, gpus, ctx, profile_goal, cur_commit);
 
         engine::scheduler::PlacementConfig cfg;
         bool has_plan = false;
+        bool loaded_ok = false;
         if (auto saved = engine::optimizer::AutoTuner::load_profile(profiles_dir, key)) {
-            std::cout << "Loaded saved profile: " << key
-                      << " (warm=" << std::fixed << std::setprecision(2)
-                      << saved->metrics.warm_decode_tok_s << " tok/s)\n";
-            cfg = saved->config;
-        } else {
-            std::cout << "No saved profile for key '" << key << "'; using PlacementPlanner top candidate.\n";
+            const auto compat = engine::optimizer::AutoTuner::check_profile_compatibility(
+                *saved, model_path, meta, gpus, cur_commit, ctx, profile_goal);
+            if (compat.compatible) {
+                std::cout << "Loaded saved profile: " << key
+                          << " (warm=" << std::fixed << std::setprecision(2)
+                          << saved->metrics.warm_decode_tok_s << " tok/s)\n";
+                cfg = saved->config;
+                loaded_ok = true;
+            } else {
+                spdlog::warn("Saved profile '{}' is incompatible and will be ignored:", key);
+                for (const auto& mm : compat.mismatches) {
+                    spdlog::warn("  - {}", mm);
+                }
+            }
+        }
+        if (!loaded_ok) {
+            std::cout << "No compatible saved profile for key '" << key << "'; using PlacementPlanner top candidate.\n";
             engine::scheduler::PlannerOptions popts;
             popts.vram_reserve_mib = vram_reserve_mib;
             const auto plan_res =
@@ -471,7 +508,8 @@ int main(int argc, char** argv) {
     auto* tune_sub = app.add_subcommand("tune", "Benchmark candidate configs and save best JSON profile");
     tune_sub->add_option("model", tune_model, "Path to GGUF model")->required();
     tune_sub->add_option("--ctx", tune_opts.context_size, "Target context size (default: 16384)");
-    tune_sub->add_option("--profile", tune_opts.goal, "Goal: performance, long-context, balanced");
+    tune_sub->add_option("--profile", tune_opts.goal, "Goal: performance, warm-decode, interactive, ttft, long-context, long-request, balanced");
+    tune_sub->add_option("--min-kv-quality", tune_opts.min_kv_quality, "Minimum KV cache quality rank (0=any, 1=q4, 2=q8/q4, 3=q8, 4=f16)");
     tune_sub->add_option("--server-bin", tune_opts.server_bin, "Path to llama-server binary");
     tune_sub->add_option("--port", tune_opts.port, "Benchmark port (default: 8081)");
     auto* tune_prompt = tune_sub->add_option("--prompt-file", tune_opts.prompt_file, "Benchmark using this UTF-8 prompt file")

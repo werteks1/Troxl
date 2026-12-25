@@ -19,6 +19,9 @@ struct BenchResult {
     std::string saved_json_path;
     std::vector<BenchRow> rows;
     std::string raw_output;
+    std::string error;
+
+    bool ok() const { return exit_code == 0 && !rows.empty(); }
 };
 
 class BenchRunner {

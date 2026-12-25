@@ -58,14 +58,40 @@ struct TuneAttempt {
     std::string reject_reason;
 };
 
+struct ProfileDeviceFingerprint {
+    std::string uuid;
+    std::string pci_bus_id;
+    std::string name;
+    int pcie_gen = 0;
+    int pcie_width = 0;
+};
+
+struct SelectionResult {
+    int winner_index = -1;
+    int runner_up_index = -1;
+    std::string rationale;
+};
+
+struct CompatibilityResult {
+    bool compatible = false;
+    std::vector<std::string> mismatches;
+};
+
 struct SavedProfile {
+    int schema_version = 2;
     std::string profile_key;
     std::string model_path;
+    std::string model_id;
     std::string model_arch;
     std::string gpu_uuid;
+    std::vector<ProfileDeviceFingerprint> devices;
     std::string llama_commit;
     std::uint64_t context_size = 16384;
     std::string goal = "performance";
+    std::string cache_type_k;
+    std::string cache_type_v;
+    std::string runner_up_name;
+    std::string selection_reason;
     scheduler::PlacementConfig config;
     TuneMetrics metrics;
 };
@@ -87,6 +113,8 @@ struct TuneOptions {
     std::uint64_t min_prompt_tokens = 0;
     std::string profiles_dir = "configs/profiles";
     std::string results_dir = "results";
+    std::string required_workload_id;
+    int min_kv_quality = 0;
     int port = 8081;
     int max_candidates = 2;
     int max_oom_retries = 3;
@@ -101,11 +129,35 @@ using CandidateRunnerFn = std::function<TuneMetrics(const std::string&,
 
 class AutoTuner {
 public:
+    static int kv_quality_rank(const std::string& type_k, const std::string& type_v);
+
+    static std::string make_model_id(const std::string& model_path,
+                                     const model::ModelMetadata& meta);
+
     static std::string make_profile_key(const std::string& model_path,
                                         const model::ModelMetadata& meta,
                                         const std::vector<hardware::GpuInfo>& gpus,
                                         std::uint64_t context_size,
-                                        const std::string& goal);
+                                        const std::string& goal,
+                                        const std::string& llama_commit = "",
+                                        const std::string& cache_type_k = "",
+                                        const std::string& cache_type_v = "");
+
+    static SelectionResult select_best(std::vector<TuneAttempt>& attempts,
+                                       const std::string& goal,
+                                       const std::string& required_workload_id = "",
+                                       int min_kv_rank = 0);
+
+    static CompatibilityResult check_profile_compatibility(
+        const SavedProfile& profile,
+        const std::string& model_path,
+        const model::ModelMetadata& meta,
+        const std::vector<hardware::GpuInfo>& current_gpus,
+        const std::string& current_llama_commit,
+        std::uint64_t context_size,
+        const std::string& goal,
+        const std::string& req_cache_k = "",
+        const std::string& req_cache_v = "");
 
     static std::optional<SavedProfile> load_profile(const std::string& profiles_dir,
                                                     const std::string& profile_key);
