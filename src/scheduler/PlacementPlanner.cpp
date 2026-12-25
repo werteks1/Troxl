@@ -190,13 +190,40 @@ PlacementConfig PlacementConfig::from_json(const nlohmann::json& j) {
     return c;
 }
 
-std::vector<PlacementConfig> PlacementPlanner::generate_candidates(
+PlanResult PlacementPlanner::plan(
     const model::ModelMetadata& meta,
     const std::vector<hardware::GpuInfo>& gpus,
     const hardware::CpuInfo& cpu,
     std::uint64_t context_size,
-    const std::string& goal) {
-    std::vector<PlacementConfig> candidates;
+    const std::string& goal,
+    const PlannerOptions& opts) {
+    PlanResult result;
+
+    // Never silently shrink the requested context.
+    if (meta.context_length > 0 && context_size > meta.context_length) {
+        RejectedCandidate rej;
+        rej.name = "context_limit";
+        rej.reason = "Requested context " + std::to_string(context_size) +
+                     " exceeds model max context " + std::to_string(meta.context_length);
+        result.rejected.push_back(std::move(rej));
+        return result;
+    }
+
+    const std::uint64_t explicit_reserve_bytes = opts.vram_reserve_mib * kMiB;
+
+    auto accept_or_reject_gpu = [&](PlacementConfig cfg) {
+        if (cfg.estimated_memory.fits_vram) {
+            result.candidates.push_back(std::move(cfg));
+        } else {
+            RejectedCandidate rej;
+            rej.name = cfg.name;
+            rej.reason = cfg.estimated_memory.rejection_reason.empty()
+                             ? "Insufficient VRAM"
+                             : cfg.estimated_memory.rejection_reason;
+            rej.estimated_memory = std::move(cfg.estimated_memory);
+            result.rejected.push_back(std::move(rej));
+        }
+    };
 
     hardware::GpuInfo primary_gpu;
     if (!gpus.empty()) {
@@ -206,20 +233,19 @@ std::vector<PlacementConfig> PlacementPlanner::generate_candidates(
     }
 
     const bool is_moe = (meta.expert_count > 0 && meta.expert_tensor_bytes > 0);
-    const std::uint64_t reserve_mib = 512ULL;
 
     // Проверяем, помещается ли вся модель целиком в VRAM
-    {
+    if (!gpus.empty()) {
         memory::MemoryRequest full_req;
         full_req.context_size = context_size;
         full_req.ubatch_size = 512;
         full_req.enable_mtp = meta.has_mtp;
         full_req.use_moe_cache = false;
         full_req.n_cpu_moe = 0;
-        full_req.vram_reserve_bytes = reserve_mib * kMiB;
+        full_req.vram_reserve_bytes = explicit_reserve_bytes;
 
         const auto full_plan = memory::MemoryManager::plan_single_gpu(meta, primary_gpu, cpu, full_req);
-        if (full_plan.fits_vram && !gpus.empty()) {
+        if (full_plan.fits_vram) {
             PlacementConfig cfg;
             cfg.name = "full_gpu";
             cfg.strategy = "full_gpu";
@@ -236,8 +262,8 @@ std::vector<PlacementConfig> PlacementPlanner::generate_candidates(
             }
             apply_cpu_affinity(cfg, cpu, /*leave_host_core=*/false);
             cfg.estimated_memory = full_plan;
-            candidates.push_back(std::move(cfg));
-            return candidates;
+            result.candidates.push_back(std::move(cfg));
+            return result;
         }
     }
 
@@ -246,17 +272,18 @@ std::vector<PlacementConfig> PlacementPlanner::generate_candidates(
                                             const std::string& tk,
                                             const std::string& tv,
                                             double cpu_share,
+                                            std::uint32_t ubatch_size,
                                             bool use_fit_flag,
                                             bool enable_mtp) {
             memory::MemoryRequest req;
             req.context_size = context_size;
-            req.ubatch_size = 512;
+            req.ubatch_size = ubatch_size;
             req.batch_size = 4096;
             req.cache_type_k = tk;
             req.cache_type_v = tv;
             req.enable_mtp = enable_mtp;
             req.use_moe_cache = true;
-            req.vram_reserve_bytes = reserve_mib * kMiB;
+            req.vram_reserve_bytes = explicit_reserve_bytes;
 
             const auto plan = memory::MemoryManager::plan_single_gpu(meta, primary_gpu, cpu, req);
             PlacementConfig cfg;
@@ -265,14 +292,14 @@ std::vector<PlacementConfig> PlacementPlanner::generate_candidates(
             cfg.n_gpu_layers = 99;
             cfg.cpu_moe_all = true;
             cfg.context_size = context_size;
-            cfg.ubatch_size = 512;
+            cfg.ubatch_size = ubatch_size;
             cfg.batch_size = 4096;
             cfg.cache_type_k = tk;
             cfg.cache_type_v = tv;
             cfg.flash_attn = true;
             cfg.load_mode = plan.can_pin_dio ? "dio" : "auto";
             cfg.moe_cache_cpu_share = cpu_share;
-            cfg.fit_target_mib = static_cast<int>(reserve_mib);
+            cfg.fit_target_mib = static_cast<int>(plan.gpu_budget.reserve_bytes / kMiB);
             if (use_fit_flag) {
                 cfg.moe_cache_mib = -1; // --moe-cache-fit
             } else {
@@ -287,34 +314,47 @@ std::vector<PlacementConfig> PlacementPlanner::generate_candidates(
             return cfg;
         };
 
-        // Кандидат 1: динамический MoE-кэш (--moe-cache-fit) + cpu-share 0.95 + MTP (победитель Stage 1: 53.6 tok/s)
         auto c1 = make_moe_cache_candidate(
-            "moe_cache_fit_share95", "q8_0", "q8_0", 0.95, /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp);
-        candidates.push_back(c1);
-
-        // Кандидат 2: альтернативный cpu-share 0.85 (или explicit cache size для сравнения)
+            "moe_cache_fit_share95", "q8_0", "q8_0", 0.95, 512, /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp);
         auto c2 = make_moe_cache_candidate(
-            "moe_cache_fit_share85", "q8_0", "q8_0", 0.85, /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp);
-        candidates.push_back(c2);
+            "moe_cache_fit_share85", "q8_0", "q8_0", 0.85, 512, /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp);
 
-        // Если при длинном контексте (>= 128K) q8_0/q8_0 сжимает кэш ниже 1024 MiB, добавляем вариант q8_0/q4_0
-        if (context_size >= 131072 && c1.estimated_memory.max_moe_cache_bytes < 1024ULL * kMiB) {
+        std::vector<PlacementConfig> ordered;
+        const bool need_kv_quant =
+            (context_size >= 131072) &&
+            (!c1.estimated_memory.fits_vram || c1.estimated_memory.max_moe_cache_bytes < 1024ULL * kMiB);
+
+        if (need_kv_quant) {
             auto c_q4v = make_moe_cache_candidate(
-                "moe_cache_kv_q8_q4", "q8_0", "q4_0", 0.95, /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp);
+                "moe_cache_kv_q8_q4", "q8_0", "q4_0", 0.95, 512, /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp);
+            auto c_q4kv = make_moe_cache_candidate(
+                "moe_cache_kv_q4_q4", "q4_0", "q4_0", 0.95, (context_size >= 262144 ? 128U : 512U),
+                /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp);
             if (goal == "long-context") {
-                candidates.insert(candidates.begin(), std::move(c_q4v));
+                ordered.push_back(std::move(c_q4v));
                 if (context_size >= 262144) {
-                    auto c_q4kv = make_moe_cache_candidate(
-                        "moe_cache_kv_q4_q4", "q4_0", "q4_0", 0.95, /*use_fit_flag=*/true, meta.has_mtp);
-                    c_q4kv.ubatch_size = 128; // saves ~80-100 MiB compute mask VRAM for MoE cache at 256K
-                    candidates.insert(candidates.begin() + 1, std::move(c_q4kv));
+                    ordered.push_back(std::move(c_q4kv));
                 }
+                ordered.push_back(std::move(c1));
+                ordered.push_back(std::move(c2));
             } else {
-                candidates.push_back(std::move(c_q4v));
+                ordered.push_back(std::move(c1));
+                ordered.push_back(std::move(c2));
+                ordered.push_back(std::move(c_q4v));
+                if (context_size >= 262144) {
+                    ordered.push_back(std::move(c_q4kv));
+                }
             }
+        } else {
+            ordered.push_back(std::move(c1));
+            ordered.push_back(std::move(c2));
         }
 
-        // Кандидат 3: статический --n-cpu-moe N как надёжный запасной вариант
+        for (auto& c : ordered) {
+            accept_or_reject_gpu(std::move(c));
+        }
+
+        // Статический --n-cpu-moe N как надёжный запасной вариант
         memory::MemoryRequest st_req;
         st_req.context_size = context_size;
         st_req.ubatch_size = 512;
@@ -322,7 +362,7 @@ std::vector<PlacementConfig> PlacementPlanner::generate_candidates(
         st_req.cache_type_v = "q8_0";
         st_req.enable_mtp = meta.has_mtp;
         st_req.use_moe_cache = false;
-        st_req.vram_reserve_bytes = reserve_mib * kMiB;
+        st_req.vram_reserve_bytes = explicit_reserve_bytes;
         const auto probe_plan = memory::MemoryManager::plan_single_gpu(meta, primary_gpu, cpu, st_req);
         st_req.n_cpu_moe = probe_plan.min_static_n_cpu_moe;
         const auto st_plan = memory::MemoryManager::plan_single_gpu(meta, primary_gpu, cpu, st_req);
@@ -344,21 +384,78 @@ std::vector<PlacementConfig> PlacementPlanner::generate_candidates(
         }
         apply_cpu_affinity(c_static, cpu, /*leave_host_core=*/false);
         c_static.estimated_memory = st_plan;
-        candidates.push_back(std::move(c_static));
-    } else {
-        // Fallback (нет CUDA GPU или плотная модель больше VRAM): CPU-only / partial offload
+        accept_or_reject_gpu(std::move(c_static));
+    } else if (gpus.empty()) {
+        memory::MemoryRequest cpu_req;
+        cpu_req.context_size = context_size;
+        cpu_req.ubatch_size = 512;
+        cpu_req.batch_size = 2048;
+        cpu_req.cache_type_k = "q8_0";
+        cpu_req.cache_type_v = "q8_0";
+        cpu_req.use_moe_cache = false;
+        const auto cpu_plan = memory::MemoryManager::plan_cpu_only(meta, cpu, cpu_req);
+
         PlacementConfig cfg;
-        cfg.name = gpus.empty() ? "cpu_only" : "partial_gpu_offload";
+        cfg.name = "cpu_only";
         cfg.strategy = "static_ncmoe";
-        cfg.n_gpu_layers = gpus.empty() ? 0 : 20;
+        cfg.n_gpu_layers = 0;
+        cfg.context_size = context_size;
+        cfg.ubatch_size = 512;
+        cfg.batch_size = 2048;
+        cfg.cache_type_k = "q8_0";
+        cfg.cache_type_v = "q8_0";
+        apply_cpu_affinity(cfg, cpu, /*leave_host_core=*/false);
+        cfg.estimated_memory = cpu_plan;
+
+        if (cpu.available && !cpu_plan.fits_ram) {
+            RejectedCandidate rej;
+            rej.name = cfg.name;
+            rej.reason = cpu_plan.rejection_reason;
+            rej.estimated_memory = cpu_plan;
+            result.rejected.push_back(std::move(rej));
+        } else {
+            result.candidates.push_back(std::move(cfg));
+        }
+    } else {
+        // Dense model larger than a single GPU: partial offload with explicit VRAM check
+        memory::MemoryRequest part_req;
+        part_req.context_size = context_size;
+        part_req.ubatch_size = 512;
+        part_req.batch_size = 2048;
+        part_req.use_moe_cache = false;
+        part_req.vram_reserve_bytes = explicit_reserve_bytes;
+        const auto part_plan = memory::MemoryManager::plan_single_gpu(meta, primary_gpu, cpu, part_req);
+
+        PlacementConfig cfg;
+        cfg.name = "partial_gpu_offload";
+        cfg.strategy = "static_ncmoe";
+        cfg.n_gpu_layers = 20;
         cfg.context_size = context_size;
         cfg.ubatch_size = 512;
         cfg.batch_size = 2048;
         apply_cpu_affinity(cfg, cpu, /*leave_host_core=*/false);
-        candidates.push_back(std::move(cfg));
+        cfg.estimated_memory = part_plan;
+        if (primary_gpu.free_vram_bytes == 0) {
+            RejectedCandidate rej;
+            rej.name = cfg.name;
+            rej.reason = part_plan.rejection_reason;
+            rej.estimated_memory = part_plan;
+            result.rejected.push_back(std::move(rej));
+        } else {
+            result.candidates.push_back(std::move(cfg));
+        }
     }
 
-    return candidates;
+    return result;
+}
+
+std::vector<PlacementConfig> PlacementPlanner::generate_candidates(
+    const model::ModelMetadata& meta,
+    const std::vector<hardware::GpuInfo>& gpus,
+    const hardware::CpuInfo& cpu,
+    std::uint64_t context_size,
+    const std::string& goal) {
+    return plan(meta, gpus, cpu, context_size, goal, {}).candidates;
 }
 
 std::optional<PlacementConfig> PlacementPlanner::oom_fallback(const PlacementConfig& failed_cfg) {

@@ -408,8 +408,11 @@ TuneReport AutoTuner::tune_with_runner(const std::string& model_path,
         runner = run_e2e_candidate;
     }
 
-    const auto candidates =
-        scheduler::PlacementPlanner::generate_candidates(meta, gpus, cpu, opts.context_size, opts.goal);
+    scheduler::PlannerOptions popts;
+    popts.vram_reserve_mib = opts.vram_reserve_mib;
+    const auto plan_res =
+        scheduler::PlacementPlanner::plan(meta, gpus, cpu, opts.context_size, opts.goal, popts);
+    const auto& candidates = plan_res.candidates;
 
     TuneReport report;
     SavedProfile& best = report.best;
@@ -422,8 +425,12 @@ TuneReport AutoTuner::tune_with_runner(const std::string& model_path,
     best.goal = opts.goal;
 
     if (candidates.empty()) {
-        best.metrics.error_category = ErrorCategory::Unknown;
-        best.metrics.error = "No valid placement candidates generated";
+        best.metrics.error_category = ErrorCategory::Oom;
+        if (!plan_res.rejected.empty()) {
+            best.metrics.error = "No valid placement candidates: " + plan_res.rejected.front().reason;
+        } else {
+            best.metrics.error = "No valid placement candidates generated";
+        }
         report.attempt_log_path = write_attempt_journal(report, opts);
         return report;
     }

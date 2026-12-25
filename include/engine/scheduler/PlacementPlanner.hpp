@@ -51,8 +51,31 @@ struct PlacementConfig {
     static PlacementConfig from_json(const nlohmann::json& j);
 };
 
+struct PlannerOptions {
+    std::uint64_t vram_reserve_mib = 0; // 0 = adaptive auto reserve
+};
+
+struct RejectedCandidate {
+    std::string name;
+    std::string reason;
+    memory::MemoryPlan estimated_memory;
+};
+
+struct PlanResult {
+    std::vector<PlacementConfig> candidates;
+    std::vector<RejectedCandidate> rejected;
+};
+
 class PlacementPlanner {
 public:
+    static PlanResult plan(
+        const model::ModelMetadata& meta,
+        const std::vector<hardware::GpuInfo>& gpus,
+        const hardware::CpuInfo& cpu,
+        std::uint64_t context_size = 16384,
+        const std::string& goal = "performance",
+        const PlannerOptions& opts = {});
+
     static std::vector<PlacementConfig> generate_candidates(
         const model::ModelMetadata& meta,
         const std::vector<hardware::GpuInfo>& gpus,

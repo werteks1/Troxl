@@ -90,6 +90,7 @@ struct TuneOptions {
     int port = 8081;
     int max_candidates = 2;
     int max_oom_retries = 3;
+    std::uint64_t vram_reserve_mib = 0; // 0 = adaptive auto reserve
     bool dry_run = false;
 };
 

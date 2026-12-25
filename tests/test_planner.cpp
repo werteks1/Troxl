@@ -53,6 +53,7 @@ int main() {
     meta.architecture = "qwen4exp";
     meta.name = "Qwen4-35B-A3B";
     meta.block_count = 41;
+    meta.context_length = 1048576;
     meta.full_attention_layers = 10;
     meta.ssm_layers = 30;
     meta.has_mtp = true;
@@ -110,20 +111,29 @@ int main() {
     EXPECT_TRUE(has_arg(args, "draft-mtp"));
     EXPECT_TRUE(has_arg(args, "1-5"));
 
-    // At 256K, compare mixed and fully quantized KV before the q8 baseline.
-    const auto cands_256k =
-        engine::scheduler::PlacementPlanner::generate_candidates(meta, {gpu}, cpu, 262144, "long-context");
-    EXPECT_TRUE(!cands_256k.empty());
-    EXPECT_TRUE(cands_256k.size() >= 3);
-    EXPECT_EQ(cands_256k.front().cache_type_v, "q4_0");
+    // At 256K with head_dim=384, q8_0/q8_0 exceeds 7613 MiB and must be rejected explicitly,
+    // while q8_0/q4_0 and q4_0/q4_0 (ub=128) fit and are returned.
+    const auto plan_256k =
+        engine::scheduler::PlacementPlanner::plan(meta, {gpu}, cpu, 262144, "long-context");
+    const auto& cands_256k = plan_256k.candidates;
+    EXPECT_TRUE(cands_256k.size() >= 2);
     EXPECT_EQ(cands_256k[0].cache_type_k, "q8_0");
+    EXPECT_EQ(cands_256k[0].cache_type_v, "q4_0");
     EXPECT_EQ(cands_256k[1].cache_type_k, "q4_0");
     EXPECT_EQ(cands_256k[1].cache_type_v, "q4_0");
+    EXPECT_EQ(cands_256k[1].ubatch_size, 128U);
     EXPECT_EQ(cands_256k[1].spec_type, "draft-mtp");
     EXPECT_TRUE(cands_256k[1].estimated_memory.max_moe_cache_bytes >
                 cands_256k[0].estimated_memory.max_moe_cache_bytes);
-    EXPECT_EQ(cands_256k[2].cache_type_k, "q8_0");
-    EXPECT_EQ(cands_256k[2].cache_type_v, "q8_0");
+    EXPECT_TRUE(!plan_256k.rejected.empty());
+    bool q8_rejected = false;
+    for (const auto& r : plan_256k.rejected) {
+        if (r.name == "moe_cache_fit_share95" && r.reason.find("deficit") != std::string::npos &&
+            r.reason.find("GPU 0") != std::string::npos) {
+            q8_rejected = true;
+        }
+    }
+    EXPECT_TRUE(q8_rejected);
 
     // 5. JSON round-trip & profile persistence
     const auto j = best_16k.to_json();
@@ -275,6 +285,118 @@ int main() {
         std::sort(sigs.begin(), sigs.end());
         EXPECT_TRUE(std::adjacent_find(sigs.begin(), sigs.end()) == sigs.end());
         std::filesystem::remove_all(p_root);
+    }
+
+    // 7. Step 3: Per-GPU memory budget, zero free VRAM, boundary, no double-count, CPU-only, reserve & recheck
+    {
+        // 7a. No double-counting of MoE experts
+        engine::memory::MemoryRequest mc_req;
+        mc_req.context_size = 16384;
+        mc_req.ubatch_size = 512;
+        mc_req.cache_type_k = "q8_0";
+        mc_req.cache_type_v = "q8_0";
+        mc_req.enable_mtp = true;
+        mc_req.use_moe_cache = true;
+        mc_req.vram_reserve_bytes = 512ULL * kMiB;
+        const auto mc_plan = engine::memory::MemoryManager::plan_single_gpu(meta, gpu, cpu, mc_req);
+        EXPECT_TRUE(mc_plan.fits_vram);
+        EXPECT_EQ(mc_plan.gpu_budget.weights_bytes, meta.trunk_tensor_bytes);
+        EXPECT_EQ(mc_plan.gpu_budget.moe_cache_bytes, mc_plan.max_moe_cache_bytes);
+        EXPECT_EQ(mc_plan.gpu_budgets.size(), 1U);
+
+        engine::memory::MemoryRequest st_req = mc_req;
+        st_req.use_moe_cache = false;
+        st_req.n_cpu_moe = mc_plan.min_static_n_cpu_moe;
+        const auto st_plan = engine::memory::MemoryManager::plan_single_gpu(meta, gpu, cpu, st_req);
+        EXPECT_TRUE(st_plan.fits_vram);
+        EXPECT_EQ(st_plan.gpu_budget.moe_cache_bytes, 0ULL);
+        EXPECT_TRUE(st_plan.gpu_budget.weights_bytes >= meta.trunk_tensor_bytes);
+
+        // 7b. Boundary budget (available == required fits; required - 1 MiB fails with 1 MiB deficit; < reserve safe)
+        const std::uint64_t exact_req = mc_plan.gpu_budget.required_bytes();
+        engine::hardware::GpuInfo exact_gpu = gpu;
+        exact_gpu.free_vram_bytes = exact_req;
+        mc_req.moe_cache_bytes = mc_plan.gpu_budget.moe_cache_bytes;
+        const auto exact_plan = engine::memory::MemoryManager::plan_single_gpu(meta, exact_gpu, cpu, mc_req);
+        EXPECT_TRUE(exact_plan.fits_vram);
+        EXPECT_EQ(exact_plan.gpu_budget.deficit_bytes(), 0ULL);
+
+        exact_gpu.free_vram_bytes = exact_req - kMiB;
+        const auto short_plan = engine::memory::MemoryManager::plan_single_gpu(meta, exact_gpu, cpu, mc_req);
+        EXPECT_TRUE(!short_plan.fits_vram);
+        EXPECT_EQ(short_plan.gpu_budget.deficit_bytes(), kMiB);
+        EXPECT_TRUE(short_plan.rejection_reason.find("GPU 0") != std::string::npos);
+
+        exact_gpu.free_vram_bytes = 128ULL * kMiB; // less than reserve, must not underflow
+        const auto tiny_plan = engine::memory::MemoryManager::plan_single_gpu(meta, exact_gpu, cpu, mc_req);
+        EXPECT_TRUE(!tiny_plan.fits_vram);
+        EXPECT_TRUE(tiny_plan.gpu_budget.deficit_bytes() > 0ULL);
+
+        // 7c. Zero free VRAM must reject all GPU candidates without falling back to total_vram_bytes or shrinking ctx
+        engine::hardware::GpuInfo zero_gpu = gpu;
+        zero_gpu.free_vram_bytes = 0;
+        const auto zero_plan =
+            engine::scheduler::PlacementPlanner::plan(meta, {zero_gpu}, cpu, 16384, "performance");
+        EXPECT_TRUE(zero_plan.candidates.empty());
+        EXPECT_TRUE(!zero_plan.rejected.empty());
+        EXPECT_TRUE(zero_plan.rejected.front().reason.find("GPU 0") != std::string::npos);
+        EXPECT_TRUE(zero_plan.rejected.front().reason.find("deficit") != std::string::npos);
+
+        // 7d. Context exceeding model limit is rejected without silent shrinking
+        const auto huge_ctx_plan =
+            engine::scheduler::PlacementPlanner::plan(meta, {gpu}, cpu, 2000000, "performance");
+        EXPECT_TRUE(huge_ctx_plan.candidates.empty());
+        EXPECT_TRUE(!huge_ctx_plan.rejected.empty());
+        EXPECT_TRUE(huge_ctx_plan.rejected.front().reason.find("2000000") != std::string::npos);
+
+        // 7e. No GPU: small model fits RAM; huge model rejected with Host RAM deficit
+        engine::model::ModelMetadata small_meta = meta;
+        small_meta.trunk_tensor_bytes = 1ULL * kGiB;
+        small_meta.expert_tensor_bytes = 2ULL * kGiB;
+        small_meta.total_tensor_bytes = 3ULL * kGiB;
+        const auto cpu_ok =
+            engine::scheduler::PlacementPlanner::plan(small_meta, {}, cpu, 16384, "performance");
+        EXPECT_EQ(cpu_ok.candidates.size(), 1U);
+        EXPECT_EQ(cpu_ok.candidates.front().name, "cpu_only");
+        EXPECT_TRUE(cpu_ok.candidates.front().estimated_memory.fits_ram);
+
+        engine::hardware::CpuInfo small_ram = cpu;
+        small_ram.mem_available_bytes = 4ULL * kGiB;
+        const auto cpu_fail =
+            engine::scheduler::PlacementPlanner::plan(meta, {}, small_ram, 16384, "performance");
+        EXPECT_TRUE(cpu_fail.candidates.empty());
+        EXPECT_TRUE(!cpu_fail.rejected.empty());
+        EXPECT_TRUE(cpu_fail.rejected.front().reason.find("Host RAM") != std::string::npos);
+
+        // 7f. Configurable reserve vs adaptive background-load reserve
+        EXPECT_EQ(engine::memory::MemoryManager::compute_vram_reserve_bytes(gpu, 1024ULL * kMiB),
+                  1024ULL * kMiB);
+        engine::hardware::GpuInfo busy_gpu = gpu;
+        busy_gpu.free_vram_bytes = 6500ULL * kMiB; // ~1296 MiB background usage
+        const auto auto_res_idle = engine::memory::MemoryManager::compute_vram_reserve_bytes(gpu, 0);
+        const auto auto_res_busy = engine::memory::MemoryManager::compute_vram_reserve_bytes(busy_gpu, 0);
+        EXPECT_TRUE(auto_res_busy > auto_res_idle);
+
+        // 7g. Pre-launch free VRAM recheck catches sudden drop
+        EXPECT_TRUE(engine::memory::MemoryManager::recheck_before_launch(mc_plan, {gpu}).ok);
+        engine::hardware::GpuInfo drained_gpu = gpu;
+        drained_gpu.free_vram_bytes = 3000ULL * kMiB;
+        const auto recheck_fail = engine::memory::MemoryManager::recheck_before_launch(mc_plan, {drained_gpu});
+        EXPECT_TRUE(!recheck_fail.ok);
+        EXPECT_TRUE(recheck_fail.diagnostic.find("GPU 0") != std::string::npos);
+
+        // 7h. 16K & 256K Q8/Q8, Q8/Q4, Q4/Q4 KV size ordering
+        const std::uint64_t kv_16k_q8q8 =
+            engine::memory::MemoryManager::estimate_kv_cache_bytes(meta, 16384, "q8_0", "q8_0");
+        const std::uint64_t kv_256k_q8q8 =
+            engine::memory::MemoryManager::estimate_kv_cache_bytes(meta, 262144, "q8_0", "q8_0");
+        const std::uint64_t kv_256k_q8q4 =
+            engine::memory::MemoryManager::estimate_kv_cache_bytes(meta, 262144, "q8_0", "q4_0");
+        const std::uint64_t kv_256k_q4q4 =
+            engine::memory::MemoryManager::estimate_kv_cache_bytes(meta, 262144, "q4_0", "q4_0");
+        EXPECT_TRUE(kv_256k_q8q8 > kv_16k_q8q8);
+        EXPECT_TRUE(kv_256k_q8q8 > kv_256k_q8q4);
+        EXPECT_TRUE(kv_256k_q8q4 > kv_256k_q4q4);
     }
 
     std::cout << "test_planner PASSED\n";

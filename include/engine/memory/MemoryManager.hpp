@@ -11,16 +11,22 @@
 namespace engine::memory {
 
 struct DeviceBudget {
+    int gpu_index = -1;
     std::string device_name;
+    std::string device_uuid;
+    std::string pci_bus_id;
     std::uint64_t available_bytes = 0;
     std::uint64_t reserve_bytes = 0;
     std::uint64_t weights_bytes = 0;
     std::uint64_t kv_cache_bytes = 0;
     std::uint64_t recurrent_state_bytes = 0;
     std::uint64_t scratch_bytes = 0;
+    std::uint64_t moe_cache_bytes = 0;
 
     std::uint64_t required_bytes() const;
+    std::uint64_t deficit_bytes() const;
     bool fits() const;
+    std::string format_breakdown() const;
 };
 
 struct MemoryRequest {
@@ -33,22 +39,31 @@ struct MemoryRequest {
     bool use_moe_cache = true;
     int n_cpu_moe = 0;
     std::uint64_t moe_cache_bytes = 0; // 0 = auto-fit remaining VRAM
-    std::uint64_t vram_reserve_bytes = 1024ULL * 1024ULL * 1024ULL; // 1024 MiB default margin
+    std::uint64_t vram_reserve_bytes = 0; // 0 = adaptive auto reserve
 };
 
 struct MemoryPlan {
     DeviceBudget gpu_budget;
+    std::vector<DeviceBudget> gpu_budgets;
     DeviceBudget ram_budget;
     std::uint64_t max_moe_cache_bytes = 0;
     int min_static_n_cpu_moe = 0;
     bool fits_vram = false;
     bool fits_ram = false;
     bool can_pin_dio = false;
+    std::string rejection_reason;
+};
+
+struct RecheckResult {
+    bool ok = true;
+    std::string diagnostic;
 };
 
 class MemoryManager {
 public:
     static double bytes_per_kv_element(const std::string& kv_type);
+    static std::uint64_t compute_vram_reserve_bytes(const hardware::GpuInfo& gpu,
+                                                    std::uint64_t explicit_reserve_bytes = 0);
     static std::uint64_t estimate_kv_cache_bytes(const model::ModelMetadata& meta,
                                                  std::uint64_t context_size,
                                                  const std::string& type_k,
@@ -59,10 +74,23 @@ public:
                                                         std::uint64_t context_size,
                                                         bool enable_mtp);
 
+    static MemoryPlan plan_cpu_only(const model::ModelMetadata& meta,
+                                    const hardware::CpuInfo& cpu,
+                                    const MemoryRequest& req);
+
     static MemoryPlan plan_single_gpu(const model::ModelMetadata& meta,
                                       const hardware::GpuInfo& gpu,
                                       const hardware::CpuInfo& cpu,
                                       const MemoryRequest& req);
+
+    static MemoryPlan plan_multi_gpu(const model::ModelMetadata& meta,
+                                     const std::vector<hardware::GpuInfo>& ordered_gpus,
+                                     const std::vector<double>& splits,
+                                     const hardware::CpuInfo& cpu,
+                                     const MemoryRequest& req);
+
+    static RecheckResult recheck_before_launch(const MemoryPlan& plan,
+                                               const std::vector<hardware::GpuInfo>& fresh_gpus);
 };
 
 } // namespace engine::memory

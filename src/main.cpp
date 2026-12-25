@@ -188,17 +188,38 @@ int cmd_bench(const std::string& model_path,
 int cmd_plan(const std::string& model_path,
              std::uint64_t ctx,
              const std::string& profile_goal,
+             std::uint64_t vram_reserve_mib,
              bool as_json) {
     try {
         const auto cpu = engine::hardware::CPUDiscovery::discover();
         const auto gpus = engine::hardware::GPUDiscovery::discover();
         const auto meta = engine::model::ModelInspector::inspect(model_path);
-        const auto candidates =
-            engine::scheduler::PlacementPlanner::generate_candidates(meta, gpus, cpu, ctx, profile_goal);
+        engine::scheduler::PlannerOptions popts;
+        popts.vram_reserve_mib = vram_reserve_mib;
+        const auto plan_res =
+            engine::scheduler::PlacementPlanner::plan(meta, gpus, cpu, ctx, profile_goal, popts);
+
+        auto budget_to_json = [](const engine::memory::DeviceBudget& b) {
+            return nlohmann::json{
+                {"gpu_index", b.gpu_index},
+                {"device_name", b.device_name},
+                {"device_uuid", b.device_uuid},
+                {"weights_mib", b.weights_bytes / (1024ULL * 1024ULL)},
+                {"kv_mib", b.kv_cache_bytes / (1024ULL * 1024ULL)},
+                {"ssm_mib", b.recurrent_state_bytes / (1024ULL * 1024ULL)},
+                {"scratch_mib", b.scratch_bytes / (1024ULL * 1024ULL)},
+                {"moe_cache_mib", b.moe_cache_bytes / (1024ULL * 1024ULL)},
+                {"reserve_mib", b.reserve_bytes / (1024ULL * 1024ULL)},
+                {"required_mib", (b.required_bytes() + (1024ULL * 1024ULL) - 1ULL) / (1024ULL * 1024ULL)},
+                {"available_mib", b.available_bytes / (1024ULL * 1024ULL)},
+                {"deficit_mib", (b.deficit_bytes() + (1024ULL * 1024ULL) - 1ULL) / (1024ULL * 1024ULL)},
+                {"fits", b.fits()},
+            };
+        };
 
         if (as_json) {
-            nlohmann::json out = nlohmann::json::array();
-            for (const auto& c : candidates) {
+            nlohmann::json cand_arr = nlohmann::json::array();
+            for (const auto& c : plan_res.candidates) {
                 nlohmann::json item = c.to_json();
                 item["args"] = c.to_llama_server_args();
                 item["est_kv_mib"] = c.estimated_memory.gpu_budget.kv_cache_bytes / (1024ULL * 1024ULL);
@@ -206,10 +227,36 @@ int cmd_plan(const std::string& model_path,
                 item["est_scratch_mib"] = c.estimated_memory.gpu_budget.scratch_bytes / (1024ULL * 1024ULL);
                 item["est_max_moe_cache_mib"] = c.estimated_memory.max_moe_cache_bytes / (1024ULL * 1024ULL);
                 item["fits_vram"] = c.estimated_memory.fits_vram;
-                out.push_back(std::move(item));
+                item["fits_ram"] = c.estimated_memory.fits_ram;
+                nlohmann::json gpus_j = nlohmann::json::array();
+                for (const auto& b : c.estimated_memory.gpu_budgets) {
+                    gpus_j.push_back(budget_to_json(b));
+                }
+                item["gpu_budgets"] = std::move(gpus_j);
+                item["ram_budget"] = budget_to_json(c.estimated_memory.ram_budget);
+                cand_arr.push_back(std::move(item));
             }
+            nlohmann::json rej_arr = nlohmann::json::array();
+            for (const auto& r : plan_res.rejected) {
+                nlohmann::json gpus_j = nlohmann::json::array();
+                for (const auto& b : r.estimated_memory.gpu_budgets) {
+                    gpus_j.push_back(budget_to_json(b));
+                }
+                rej_arr.push_back({
+                    {"name", r.name},
+                    {"reason", r.reason},
+                    {"gpu_budgets", std::move(gpus_j)},
+                    {"ram_budget", budget_to_json(r.estimated_memory.ram_budget)},
+                });
+            }
+            nlohmann::json out = {
+                {"context_size", ctx},
+                {"goal", profile_goal},
+                {"candidates", std::move(cand_arr)},
+                {"rejected", std::move(rej_arr)},
+            };
             std::cout << out.dump(2) << "\n";
-            return 0;
+            return plan_res.candidates.empty() ? 1 : 0;
         }
 
         std::cout << "=== Placement Plan (ctx=" << ctx << ", goal=" << profile_goal << ") ===\n";
@@ -217,16 +264,35 @@ int cmd_plan(const std::string& model_path,
                   << ", full_attn=" << meta.full_attention_layers
                   << ", ssm=" << meta.ssm_layers
                   << ", mtp=" << (meta.has_mtp ? "yes" : "no") << ")\n";
-        for (std::size_t i = 0; i < candidates.size(); ++i) {
-            const auto& c = candidates[i];
+        for (std::size_t i = 0; i < plan_res.candidates.size(); ++i) {
+            const auto& c = plan_res.candidates[i];
             const auto& mem = c.estimated_memory;
-            std::cout << "\n[" << (i + 1) << "] " << c.name << " (" << c.strategy << ")\n"
-                      << "  Est VRAM: KV=" << format_mib(mem.gpu_budget.kv_cache_bytes)
-                      << ", SSM=" << format_mib(mem.gpu_budget.recurrent_state_bytes)
-                      << ", Scratch=" << format_mib(mem.gpu_budget.scratch_bytes)
-                      << ", MaxMoECache=" << format_mib(mem.max_moe_cache_bytes)
-                      << ", fits=" << (mem.fits_vram ? "yes" : "no") << "\n"
-                      << "  Args:     " << join_args(c.to_llama_server_args()) << "\n";
+            std::cout << "\n[" << (i + 1) << "] " << c.name << " (" << c.strategy << ")\n";
+            for (const auto& b : mem.gpu_budgets) {
+                std::cout << "  " << b.format_breakdown() << "\n";
+            }
+            if (mem.gpu_budgets.empty()) {
+                std::cout << "  " << mem.ram_budget.format_breakdown() << "\n";
+            } else {
+                std::cout << "  MaxMoECache=" << format_mib(mem.max_moe_cache_bytes)
+                          << ", RAM weights=" << format_mib(mem.ram_budget.weights_bytes)
+                          << ", fits_vram=" << (mem.fits_vram ? "yes" : "no")
+                          << ", fits_ram=" << (mem.fits_ram ? "yes" : "no") << "\n";
+            }
+            std::cout << "  Args:     " << join_args(c.to_llama_server_args()) << "\n";
+        }
+        if (!plan_res.rejected.empty()) {
+            std::cout << "\n=== Rejected Candidates ===\n";
+            for (const auto& r : plan_res.rejected) {
+                std::cout << "  [X] " << r.name << ": " << r.reason << "\n";
+                for (const auto& b : r.estimated_memory.gpu_budgets) {
+                    std::cout << "      " << b.format_breakdown() << "\n";
+                }
+            }
+        }
+        if (plan_res.candidates.empty()) {
+            spdlog::error("No feasible placement candidate for requested context {}", ctx);
+            return 1;
         }
         return 0;
     } catch (const std::exception& e) {
@@ -280,6 +346,7 @@ int cmd_run(const std::string& model_path,
             const std::string& profile_goal,
             const std::string& server_bin,
             const std::string& profiles_dir,
+            std::uint64_t vram_reserve_mib,
             int port,
             bool dry_run) {
     try {
@@ -291,6 +358,7 @@ int cmd_run(const std::string& model_path,
             engine::optimizer::AutoTuner::make_profile_key(model_path, meta, gpus, ctx, profile_goal);
 
         engine::scheduler::PlacementConfig cfg;
+        bool has_plan = false;
         if (auto saved = engine::optimizer::AutoTuner::load_profile(profiles_dir, key)) {
             std::cout << "Loaded saved profile: " << key
                       << " (warm=" << std::fixed << std::setprecision(2)
@@ -298,13 +366,49 @@ int cmd_run(const std::string& model_path,
             cfg = saved->config;
         } else {
             std::cout << "No saved profile for key '" << key << "'; using PlacementPlanner top candidate.\n";
-            const auto cands =
-                engine::scheduler::PlacementPlanner::generate_candidates(meta, gpus, cpu, ctx, profile_goal);
-            if (cands.empty()) {
-                spdlog::error("PlacementPlanner produced no candidates.");
+            engine::scheduler::PlannerOptions popts;
+            popts.vram_reserve_mib = vram_reserve_mib;
+            const auto plan_res =
+                engine::scheduler::PlacementPlanner::plan(meta, gpus, cpu, ctx, profile_goal, popts);
+            if (plan_res.candidates.empty()) {
+                spdlog::error("PlacementPlanner produced no feasible candidates.");
+                for (const auto& r : plan_res.rejected) {
+                    spdlog::error("  Rejected {}: {}", r.name, r.reason);
+                }
                 return 1;
             }
-            cfg = cands.front();
+            cfg = plan_res.candidates.front();
+            has_plan = true;
+        }
+
+        if (!dry_run && !gpus.empty()) {
+            const auto fresh_gpus = engine::hardware::GPUDiscovery::discover();
+            engine::memory::MemoryPlan check_plan = cfg.estimated_memory;
+            if (!has_plan) {
+                engine::memory::MemoryRequest req;
+                req.context_size = cfg.context_size;
+                req.ubatch_size = cfg.ubatch_size;
+                req.batch_size = cfg.batch_size;
+                req.cache_type_k = cfg.cache_type_k;
+                req.cache_type_v = cfg.cache_type_v;
+                req.enable_mtp = !cfg.spec_type.empty();
+                req.use_moe_cache = (cfg.strategy == "moe_cache");
+                req.n_cpu_moe = cfg.n_cpu_moe;
+                req.moe_cache_bytes = (cfg.moe_cache_mib > 0)
+                                          ? static_cast<std::uint64_t>(cfg.moe_cache_mib) * 1024ULL * 1024ULL
+                                          : 0ULL;
+                req.vram_reserve_bytes = vram_reserve_mib > 0
+                                             ? vram_reserve_mib * 1024ULL * 1024ULL
+                                             : (cfg.fit_target_mib > 0
+                                                    ? static_cast<std::uint64_t>(cfg.fit_target_mib) * 1024ULL * 1024ULL
+                                                    : 0ULL);
+                check_plan = engine::memory::MemoryManager::plan_single_gpu(meta, fresh_gpus.front(), cpu, req);
+            }
+            const auto recheck = engine::memory::MemoryManager::recheck_before_launch(check_plan, fresh_gpus);
+            if (!recheck.ok) {
+                spdlog::error("Pre-launch memory check failed: {}", recheck.diagnostic);
+                return 1;
+            }
         }
 
         std::ostringstream cmd;
@@ -353,11 +457,13 @@ int main(int argc, char** argv) {
     std::string plan_model;
     std::uint64_t plan_ctx = 16384;
     std::string plan_goal = "performance";
+    std::uint64_t plan_vram_reserve_mib = 0;
     bool plan_json = false;
     auto* plan_sub = app.add_subcommand("plan", "Compute memory budgets and candidate llama-server configs");
     plan_sub->add_option("model", plan_model, "Path to GGUF model")->required();
     plan_sub->add_option("--ctx", plan_ctx, "Target context size (default: 16384)");
     plan_sub->add_option("--profile", plan_goal, "Goal: performance, long-context, balanced");
+    plan_sub->add_option("--vram-reserve-mib", plan_vram_reserve_mib, "VRAM reserve margin in MiB (0 = adaptive auto)");
     plan_sub->add_flag("--json", plan_json, "Output as JSON");
 
     std::string tune_model;
@@ -373,6 +479,7 @@ int main(int argc, char** argv) {
     tune_sub->add_option("--min-prompt-tokens", tune_opts.min_prompt_tokens, "Reject runs with fewer measured input tokens")
         ->needs(tune_prompt);
     tune_sub->add_option("--max-candidates", tune_opts.max_candidates, "Max candidates to benchmark (default: 2)");
+    tune_sub->add_option("--vram-reserve-mib", tune_opts.vram_reserve_mib, "VRAM reserve margin in MiB (0 = adaptive auto)");
     tune_sub->add_flag("--dry-run", tune_opts.dry_run, "Print best candidate without running benchmarks");
 
     std::string run_model;
@@ -380,6 +487,7 @@ int main(int argc, char** argv) {
     std::string run_goal = "performance";
     std::string run_server_bin = "external/llama.cpp/build/bin/llama-server";
     std::string run_profiles_dir = "configs/profiles";
+    std::uint64_t run_vram_reserve_mib = 0;
     int run_port = 8081;
     bool run_dry = false;
     auto* run_sub = app.add_subcommand("run", "Launch llama-server using saved profile or planner");
@@ -387,6 +495,7 @@ int main(int argc, char** argv) {
     run_sub->add_option("--ctx", run_ctx, "Target context size (default: 16384)");
     run_sub->add_option("--profile", run_goal, "Goal: performance, long-context, balanced");
     run_sub->add_option("--server-bin", run_server_bin, "Path to llama-server binary");
+    run_sub->add_option("--vram-reserve-mib", run_vram_reserve_mib, "VRAM reserve margin in MiB (0 = adaptive auto)");
     run_sub->add_option("--port", run_port, "Server port (default: 8081)");
     run_sub->add_flag("--dry-run", run_dry, "Print command without launching llama-server");
 
@@ -413,9 +522,9 @@ int main(int argc, char** argv) {
     if (*detect_sub) return cmd_detect(detect_pcie);
     if (*inspect_sub) return cmd_inspect(inspect_model, list_tensors);
     if (*bench_sub) return cmd_bench(bench_model, llama_bench_path, bench_args);
-    if (*plan_sub) return cmd_plan(plan_model, plan_ctx, plan_goal, plan_json);
+    if (*plan_sub) return cmd_plan(plan_model, plan_ctx, plan_goal, plan_vram_reserve_mib, plan_json);
     if (*tune_sub) return cmd_tune(tune_model, tune_opts);
-    if (*run_sub) return cmd_run(run_model, run_ctx, run_goal, run_server_bin, run_profiles_dir, run_port, run_dry);
+    if (*run_sub) return cmd_run(run_model, run_ctx, run_goal, run_server_bin, run_profiles_dir, run_vram_reserve_mib, run_port, run_dry);
     if (*serve_sub) {
         engine::api::MonitorServer server(serve_opts);
         return server.run();
