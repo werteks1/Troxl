@@ -1,19 +1,72 @@
 #!/usr/bin/env python3
 """
 End-to-end benchmark harness for llama-server (OpenAI-compatible /v1/chat/completions).
-Pure Python 3 stdlib. Runs the exact same prompts used for live Strata benchmarking,
-or a 16K-token needle-in-a-haystack retrieval check for long-context scaling tests.
+Pure Python 3 stdlib. Supports quick, full, needle16k, prompt_file, and protocol suites
+with structured error classification, port hygiene, per-GPU VRAM / RAM peak sampling,
+and log-based placement verification.
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import signal
+import socket
+import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+PROTOCOL_SCENARIOS = {
+    "16k_short": {"ctx": 16384, "target_input_tokens": 1024, "output_tokens": 256, "label": "16K: 1024/256"},
+    "16k_long": {"ctx": 16384, "target_input_tokens": 12288, "output_tokens": 256, "label": "16K: 12288/256"},
+    "256k_short": {"ctx": 262144, "target_input_tokens": 1024, "output_tokens": 256, "label": "256K: 1024/256"},
+    "256k_full": {"ctx": 262144, "target_input_tokens": 245760, "output_tokens": 256, "label": "256K: 245760/256"},
+}
+
+PORT_IN_USE_EXIT_CODE = 98
+
+_OOM_PATTERNS = (
+    "out of memory",
+    "cudaerrormemoryallocation",
+    "failed to allocate",
+    "not enough vram",
+    "insufficient memory",
+    "bad_alloc",
+    "ggml_backend_cuda_buffer_type_alloc_buffer",
+    "cublas_status_alloc_failed",
+    "unable to fit",
+)
+
+_PORT_IN_USE_PATTERNS = (
+    "address already in use",
+    "couldn't bind",
+    "failed to bind",
+    "eaddrinuse",
+)
+
+_UNSUPPORTED_FLAG_PATTERNS = (
+    "invalid argument",
+    "unknown option",
+    "unrecognized option",
+    "error while handling argument",
+    "unknown flag",
+)
+
+_MODEL_ERROR_PATTERNS = (
+    "failed to load model",
+    "failed to open",
+    "no such file",
+    "not a gguf",
+    "invalid gguf",
+    "unsupported architecture",
+    "unknown model architecture",
+)
 
 
 def build_long_prompt_7k() -> str:
@@ -49,7 +102,6 @@ def build_needle_16k_prompt() -> str:
         "Microbatch sizing effects on temporary compute buffer allocation in Turing SM 7.5",
     ]
     paragraphs = []
-    # ~135 sections * ~115 tokens/section ~= 15.5K - 16.5K tokens
     needle_idx = 68
     for i in range(135):
         t = topics[i % len(topics)]
@@ -70,22 +122,301 @@ def build_needle_16k_prompt() -> str:
     )
 
 
-def query_vram_mib() -> dict:
+def build_protocol_prompt(target_tokens: int, run_tag: str = "") -> str:
+    """Deterministic prompt generator targeting an approximate input token budget."""
+    short_tag = hashlib.sha1(run_tag.encode("utf-8")).hexdigest()[:8] if run_tag else ""
+    header = f"[R:{short_tag}] " if short_tag else ""
+    question = (
+        "\n\nSummarize the key hardware bottlenecks and memory trade-offs described above "
+        "in structured bullet points with concrete numbers."
+    )
+    unit_phrases = (
+        "alpha beta gamma delta memory bandwidth cache latency router expert layer attention tensor "
+        "kv-cache pcie riser transfer prefill decode thread core buffer quantize profile stream "
+        "cuda kernel graph batch block weight slot miss hit warm cold window prompt token "
+    )
+    # Calibrated on Qwen4 BPE tokenizer: ~5.2 chars/token for the fixed technical vocabulary above.
+    target_chars = max(256, int(target_tokens * 5.2))
+    header_len = len(header) + len(question)
+    body_budget = max(128, target_chars - header_len)
+
+    chunk_list = []
+    current_len = 0
+    idx = 0
+    while current_len < body_budget:
+        line = f"row {idx}: {unit_phrases}\n"
+        chunk_list.append(line)
+        current_len += len(line)
+        idx += 1
+    body = "".join(chunk_list)
+    if len(body) > body_budget:
+        # Trim on a whitespace boundary to avoid partial garbage tokens.
+        cut = body.rfind(" ", 0, body_budget)
+        body = body[: cut if cut > 0 else body_budget]
+    return header + body + question
+
+
+def check_port_in_use(host: str, port: int) -> bool:
+    """Return True if a process is already accepting connections or holding the bind address."""
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        pass
+
+    bind_host = host or "127.0.0.1"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind_host, port))
+        return False
+    except OSError:
+        return True
+    finally:
+        sock.close()
+
+
+def wait_for_port_free(host: str, port: int, timeout_s: float = 10.0) -> bool:
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        if not check_port_in_use(host, port):
+            return True
+        time.sleep(0.2)
+    return not check_port_in_use(host, port)
+
+
+def classify_error(
+    exc: Exception | None,
+    returncode: int | None,
+    log_text: str,
+) -> tuple[str, str]:
+    """Classify a benchmark failure into a stable category and concise diagnostic message."""
+    exc_text = f"{type(exc).__name__}: {exc}" if exc is not None else ""
+    combined = f"{exc_text}\n{log_text}".lower()
+
+    tail_lines = [ln.strip() for ln in (log_text or "").splitlines() if ln.strip()][-12:]
+    tail_summary = " | ".join(tail_lines) if tail_lines else ""
+
+    def _msg(prefix: str) -> str:
+        parts = [prefix]
+        if exc_text:
+            parts.append(exc_text)
+        if returncode is not None:
+            parts.append(f"exit_code={returncode}")
+        if tail_summary:
+            parts.append(f"log_tail={tail_summary[-500:]}")
+        return "; ".join(parts)
+
+    if any(p in combined for p in _PORT_IN_USE_PATTERNS):
+        return "port_in_use", _msg("Port already in use")
+    if any(p in combined for p in _OOM_PATTERNS):
+        return "oom", _msg("Out of memory")
+    if any(p in combined for p in _UNSUPPORTED_FLAG_PATTERNS):
+        return "unsupported_flag", _msg("Unsupported server flag")
+    if any(p in combined for p in _MODEL_ERROR_PATTERNS):
+        return "model_error", _msg("Model load error")
+    if isinstance(exc, (TimeoutError, socket.timeout)) or (
+        isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (TimeoutError, socket.timeout))
+    ) or "timed out" in combined:
+        return "timeout", _msg("Operation timed out")
+    return "unknown", _msg("Benchmark failed")
+
+
+def parse_placement_from_log(log_text: str) -> dict:
+    """Extract GPU layer offload, active CUDA devices, and MoE cache allocations from llama-server log."""
+    offload_lines = re.findall(r"(offloaded\s+\d+/\d+\s+layers[^\n]*)", log_text, flags=re.IGNORECASE)
+    cuda_devices = sorted(set(re.findall(r"\b(CUDA\d+)\b", log_text)))
+    moe_cache_lines = [
+        ln.strip()
+        for ln in log_text.splitlines()
+        if re.search(r"moe[-_ ]cache", ln, flags=re.IGNORECASE) and re.search(r"\d+\s*(MiB|MB|slots|experts)", ln, flags=re.IGNORECASE)
+    ][:10]
+    kv_lines = [
+        ln.strip()
+        for ln in log_text.splitlines()
+        if re.search(r"KV buffer size", ln, flags=re.IGNORECASE)
+    ][:10]
+    compute_lines = [
+        ln.strip()
+        for ln in log_text.splitlines()
+        if re.search(r"compute buffer size", ln, flags=re.IGNORECASE)
+    ][:10]
+    return {
+        "offloaded_layers": offload_lines[-1] if offload_lines else "",
+        "active_cuda_devices": cuda_devices,
+        "moe_cache_lines": moe_cache_lines,
+        "kv_buffer_lines": kv_lines,
+        "compute_buffer_lines": compute_lines,
+    }
+
+
+def query_all_gpus_vram_mib() -> list[dict]:
     try:
         out = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=memory.used,memory.free,memory.total",
+                "--query-gpu=index,uuid,memory.used,memory.free,memory.total",
                 "--format=csv,noheader,nounits",
             ],
             text=True,
             timeout=5,
         ).strip()
-        first = out.splitlines()[0]
-        used, free, total = [int(x.strip()) for x in first.split(",")]
-        return {"used_mib": used, "free_mib": free, "total_mib": total}
-    except Exception as e:
-        return {"error": str(e)}
+        gpus = []
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) < 5:
+                continue
+            gpus.append(
+                {
+                    "index": int(parts[0]),
+                    "uuid": parts[1],
+                    "used_mib": int(parts[2]),
+                    "free_mib": int(parts[3]),
+                    "total_mib": int(parts[4]),
+                }
+            )
+        return gpus
+    except Exception:
+        return []
+
+
+def query_vram_mib() -> dict:
+    gpus = query_all_gpus_vram_mib()
+    if gpus:
+        g0 = gpus[0]
+        return {"used_mib": g0["used_mib"], "free_mib": g0["free_mib"], "total_mib": g0["total_mib"]}
+    return {"error": "nvidia-smi unavailable"}
+
+
+def query_ram_used_mib() -> int:
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.exists():
+        return 0
+    total_kb = 0
+    avail_kb = 0
+    try:
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                total_kb = int(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                avail_kb = int(line.split()[1])
+        if total_kb > 0 and avail_kb >= 0:
+            return max(0, (total_kb - avail_kb) // 1024)
+    except Exception:
+        return 0
+    return 0
+
+
+class TelemetrySampler:
+    """Background VRAM (per-GPU) and Host RAM peak sampler across benchmark stages."""
+
+    def __init__(self, interval_s: float = 0.25):
+        self.interval_s = interval_s
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._stage = "load"
+        self._thread: threading.Thread | None = None
+        self.stage_gpu_peaks: dict[str, dict[int, dict]] = {
+            "load": {},
+            "prefill_decode": {},
+            "overall": {},
+        }
+        self.stage_ram_peaks: dict[str, int] = {
+            "load": 0,
+            "prefill_decode": 0,
+            "overall": 0,
+        }
+
+    def set_stage(self, stage: str) -> None:
+        with self._lock:
+            self._stage = stage
+            self.stage_gpu_peaks.setdefault(stage, {})
+            self.stage_ram_peaks.setdefault(stage, 0)
+
+    def sample_once(self) -> None:
+        gpus = query_all_gpus_vram_mib()
+        ram_mib = query_ram_used_mib()
+        with self._lock:
+            for st in (self._stage, "overall"):
+                st_gpus = self.stage_gpu_peaks.setdefault(st, {})
+                for g in gpus:
+                    idx = g["index"]
+                    prev = st_gpus.get(idx)
+                    if prev is None:
+                        st_gpus[idx] = {
+                            "index": idx,
+                            "uuid": g["uuid"],
+                            "peak_used_mib": g["used_mib"],
+                            "min_free_mib": g["free_mib"],
+                            "total_mib": g["total_mib"],
+                        }
+                    else:
+                        if g["used_mib"] > prev["peak_used_mib"]:
+                            prev["peak_used_mib"] = g["used_mib"]
+                        if g["free_mib"] < prev["min_free_mib"]:
+                            prev["min_free_mib"] = g["free_mib"]
+                if ram_mib > self.stage_ram_peaks.get(st, 0):
+                    self.stage_ram_peaks[st] = ram_mib
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.sample_once()
+            self._stop.wait(self.interval_s)
+
+    def start(self) -> None:
+        self.sample_once()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self.sample_once()
+
+    def summary(self) -> dict:
+        with self._lock:
+            overall_gpus = [self.stage_gpu_peaks["overall"][k] for k in sorted(self.stage_gpu_peaks["overall"])]
+            stages = {}
+            for st, gmap in self.stage_gpu_peaks.items():
+                stages[st] = {
+                    "gpu_peaks": [gmap[k] for k in sorted(gmap)],
+                    "peak_ram_mib": self.stage_ram_peaks.get(st, 0),
+                }
+            return {
+                "vram_peak_by_gpu_mib": [g["peak_used_mib"] for g in overall_gpus],
+                "vram_peak_by_gpu_detail": overall_gpus,
+                "peak_ram_mib": self.stage_ram_peaks.get("overall", 0),
+                "vram_stages": stages,
+            }
+
+
+def compute_protocol_summary(measured_runs: list[dict]) -> dict:
+    """Compute medians over measured runs, skipping missing/None metrics rather than treating them as 0."""
+    def _median(key: str) -> float | None:
+        vals = [float(r[key]) for r in measured_runs if r.get(key) is not None]
+        if not vals:
+            return None
+        return round(float(statistics.median(vals)), 3)
+
+    def _pick_decode(r: dict) -> float | None:
+        if r.get("server_decode_tok_s") is not None:
+            return float(r["server_decode_tok_s"])
+        if r.get("decode_tok_s_client") is not None:
+            return float(r["decode_tok_s_client"])
+        return None
+
+    decode_vals = [v for v in (_pick_decode(r) for r in measured_runs) if v is not None]
+    return {
+        "measured_count": len(measured_runs),
+        "ttft_ms_median": _median("ttft_ms"),
+        "prefill_tok_s_median": _median("server_prompt_tok_s"),
+        "decode_tok_s_median": round(float(statistics.median(decode_vals)), 3) if decode_vals else None,
+        "total_time_s_median": _median("total_time_s"),
+    }
 
 
 def wait_for_health(port: int, proc: subprocess.Popen, timeout_s: int = 180) -> float:
@@ -111,7 +442,10 @@ def run_chat_request(
     prompt: str,
     max_tokens: int,
     temperature: float = 0.7,
+    seed: int | None = None,
+    cache_prompt: bool | None = None,
     needle_expected: str | None = None,
+    timeout_s: int = 300,
 ) -> dict:
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     payload = {
@@ -123,6 +457,11 @@ def run_chat_request(
         "stream_options": {"include_usage": True},
         "timings_per_token": True,
     }
+    if seed is not None:
+        payload["seed"] = seed
+    if cache_prompt is not None:
+        payload["cache_prompt"] = cache_prompt
+
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -131,14 +470,32 @@ def run_chat_request(
     )
 
     t0 = time.perf_counter()
+    deadline = t0 + timeout_s
     t_first = None
     chunks = 0
     full_text_parts = []
     usage = None
     timings = None
 
-    with urllib.request.urlopen(req, timeout=300) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw_sock = None
+        try:
+            fp = getattr(resp, "fp", None)
+            raw_obj = getattr(fp, "raw", None)
+            raw_sock = getattr(raw_obj, "_sock", None)
+        except Exception:
+            raw_sock = None
+
         for raw_line in resp:
+            now = time.perf_counter()
+            remaining = deadline - now
+            if remaining <= 0:
+                raise TimeoutError(f"Request '{name}' exceeded wall-clock timeout of {timeout_s}s")
+            if raw_sock is not None:
+                try:
+                    raw_sock.settimeout(max(0.1, remaining))
+                except OSError:
+                    pass
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line.startswith("data:"):
                 continue
@@ -150,6 +507,8 @@ def run_chat_request(
                 usage = obj["usage"]
             if obj.get("timings"):
                 timings = obj["timings"]
+            if obj.get("error"):
+                raise RuntimeError(f"Server error in stream: {obj['error']}")
             choices = obj.get("choices") or []
             if choices:
                 delta = choices[0].get("delta") or {}
@@ -170,12 +529,14 @@ def run_chat_request(
 
     server_pp = round(timings["prompt_per_second"], 2) if (timings and "prompt_per_second" in timings) else None
     server_tg = round(timings["predicted_per_second"], 2) if (timings and "predicted_per_second" in timings) else None
+    cache_n = timings.get("cache_n") if (timings and "cache_n" in timings) else None
 
     res = {
         "name": name,
         "max_tokens": max_tokens,
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
+        "cache_n": cache_n,
         "stream_chunks": chunks,
         "ttft_ms": ttft_ms,
         "total_time_s": round(t_end - t0, 3),
@@ -192,12 +553,31 @@ def run_chat_request(
         res["full_answer"] = full_text
 
     print(
-        f"[{name}] prompt={prompt_toks} comp={comp_toks} TTFT={ttft_ms}ms "
-        f"pp={server_pp} tok/s tg_srv={server_tg} tg_cli={decode_ts} tok/s"
+        f"[{name}] prompt={prompt_toks} cache_n={cache_n} comp={comp_toks} TTFT={ttft_ms}ms "
+        f"pp={server_pp} tok/s tg_srv={server_tg} tg_cli={decode_ts} tok/s total={res['total_time_s']}s"
         + (f" needle={res['needle_found']}" if needle_expected is not None else ""),
         flush=True,
     )
     return res
+
+
+def terminate_process(proc: subprocess.Popen, sigint_timeout: float = 10.0, sigterm_timeout: float = 5.0) -> int | None:
+    if proc.poll() is not None:
+        return proc.returncode
+    try:
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=sigint_timeout)
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=sigterm_timeout)
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return proc.returncode
 
 
 def main() -> int:
@@ -212,16 +592,55 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8081, help="Server port (default: 8081)")
     parser.add_argument(
         "--mode",
-        choices=["full", "quick", "needle16k"],
+        choices=["full", "quick", "needle16k", "protocol"],
         default="full",
         help="Benchmark suite mode",
+    )
+    parser.add_argument(
+        "--scenario",
+        choices=list(PROTOCOL_SCENARIOS.keys()),
+        default="16k_short",
+        help="Scenario for --mode protocol",
+    )
+    parser.add_argument("--warmup", type=int, default=1, help="Warmup runs for --mode protocol (default: 1)")
+    parser.add_argument("--repeats", type=int, default=3, help="Measured runs for --mode protocol (default: 3)")
+    parser.add_argument("--seed", type=int, default=42, help="Fixed RNG seed for --mode protocol (default: 42)")
+    parser.add_argument(
+        "--disable-prefix-reuse",
+        dest="disable_prefix_reuse",
+        action="store_true",
+        default=True,
+        help="Disable KV prefix reuse during protocol measurements (default: enabled)",
+    )
+    parser.add_argument(
+        "--allow-prefix-reuse",
+        dest="disable_prefix_reuse",
+        action="store_false",
+        help="Allow KV prefix reuse during protocol measurements",
     )
     parser.add_argument("--taskset", default="", help="Optional CPU list for taskset -c")
     parser.add_argument("--results-dir", default="results", help="Output directory")
     parser.add_argument("--startup-timeout", type=int, default=180, help="Health wait timeout (s)")
+    parser.add_argument("--request-timeout", type=int, default=300, help="Per-request HTTP timeout (s)")
+    parser.add_argument("--prompt-file", type=Path, help="Benchmark once with this UTF-8 prompt instead of the selected suite")
+    parser.add_argument("--min-prompt-tokens", type=int, default=0, help="Reject a file-based run below this measured input size")
     parser.add_argument("server_args", nargs=argparse.REMAINDER, help="Extra args for llama-server after --")
 
     args = parser.parse_args()
+    if args.min_prompt_tokens < 0 or (args.min_prompt_tokens and args.prompt_file is None):
+        parser.error("--min-prompt-tokens must be non-negative and requires --prompt-file")
+    if args.warmup < 0 or args.repeats < 1:
+        parser.error("--warmup must be >= 0 and --repeats must be >= 1")
+
+    file_prompt = None
+    if args.prompt_file is not None:
+        try:
+            file_prompt = args.prompt_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as e:
+            parser.error(f"cannot read prompt file: {e}")
+        if not file_prompt.strip():
+            parser.error("prompt file is empty")
+
     extra = list(args.server_args)
     if extra and extra[0] == "--":
         extra = extra[1:]
@@ -230,32 +649,126 @@ def main() -> int:
     log_path = os.path.join(args.results_dir, f"e2e_{args.tag}.server.log")
     json_path = os.path.join(args.results_dir, f"e2e_{args.tag}.json")
 
+    host = "127.0.0.1"
     cmd = []
     if args.taskset:
         cmd.extend(["taskset", "-c", args.taskset])
-    cmd.extend([args.server_bin, "--host", "127.0.0.1", "--port", str(args.port), "-m", args.model])
+    cmd.extend([args.server_bin, "--host", host, "--port", str(args.port), "-m", args.model])
     cmd.extend(extra)
 
-    print(f"Launching: {' '.join(cmd)}", flush=True)
-    log_f = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-
+    mode_name = "prompt_file" if file_prompt is not None else args.mode
     result = {
         "tag": args.tag,
-        "mode": args.mode,
+        "mode": mode_name,
+        "scenario": args.scenario if mode_name == "protocol" else None,
+        "workload_id": f"protocol:{args.scenario}" if mode_name == "protocol" else mode_name,
         "cmd": cmd,
         "log_path": log_path,
         "status": "error",
+        "error_category": "none",
+        "exit_code": 0,
+        "port_released": True,
+        "vram_before_load": query_all_gpus_vram_mib(),
         "runs": [],
     }
 
+    if check_port_in_use(host, args.port):
+        result["error_category"] = "port_in_use"
+        result["exit_code"] = PORT_IN_USE_EXIT_CODE
+        result["port_released"] = False
+        result["error"] = f"Port {host}:{args.port} is already in use; refusing to launch llama-server"
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(result, f, indent=2, ensure_ascii=False)
+        print(f"ERROR [port_in_use]: {result['error']}", file=sys.stderr, flush=True)
+        print(f"Saved: {json_path} (status=error, category=port_in_use)", flush=True)
+        return PORT_IN_USE_EXIT_CODE
+
+    print(f"Launching: {' '.join(cmd)}", flush=True)
+    log_f = open(log_path, "w", encoding="utf-8")
+    sampler = TelemetrySampler(interval_s=0.25)
+    proc = None
+    caught_exc: Exception | None = None
+    proc_rc: int | None = None
+
     try:
+        proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+        sampler.start()
+
         load_s = wait_for_health(args.port, proc, timeout_s=args.startup_timeout)
         result["startup_time_s"] = load_s
-        result["vram_after_load"] = query_vram_mib()
+        gpus_after_load = query_all_gpus_vram_mib()
+        result["vram_by_gpu_after_load"] = gpus_after_load
+        result["vram_after_load"] = (
+            {
+                "used_mib": gpus_after_load[0]["used_mib"],
+                "free_mib": gpus_after_load[0]["free_mib"],
+                "total_mib": gpus_after_load[0]["total_mib"],
+            }
+            if gpus_after_load
+            else {"error": "nvidia-smi unavailable"}
+        )
         print(f"Server ready in {load_s}s; VRAM={result['vram_after_load']}", flush=True)
+        sampler.set_stage("prefill_decode")
 
-        if args.mode in ("full", "quick"):
+        if file_prompt is not None:
+            run = run_chat_request(
+                args.port,
+                "long_prompt",
+                file_prompt,
+                max_tokens=512,
+                temperature=0.0,
+                seed=args.seed,
+                timeout_s=max(args.request_timeout, 3600),
+            )
+            result["runs"].append(run)
+            if (run["prompt_tokens"] or 0) < args.min_prompt_tokens:
+                raise ValueError(
+                    f"Measured {run['prompt_tokens']} input tokens, expected at least {args.min_prompt_tokens}"
+                )
+        elif args.mode == "protocol":
+            spec = PROTOCOL_SCENARIOS[args.scenario]
+            result["scenario_spec"] = spec
+            result["warmup_runs"] = []
+            result["measured_runs"] = []
+            result["seed"] = args.seed
+            result["disable_prefix_reuse"] = args.disable_prefix_reuse
+
+            for w in range(args.warmup):
+                tag = f"cold_w{w+1}_{args.tag}" if args.disable_prefix_reuse else ""
+                prompt = build_protocol_prompt(spec["target_input_tokens"], run_tag=tag)
+                r = run_chat_request(
+                    args.port,
+                    f"warmup_{w+1}_{args.scenario}",
+                    prompt,
+                    max_tokens=spec["output_tokens"],
+                    temperature=0.0,
+                    seed=args.seed,
+                    cache_prompt=False if args.disable_prefix_reuse else None,
+                    timeout_s=args.request_timeout,
+                )
+                r["phase"] = "warmup_cold" if w == 0 else "warmup"
+                result["warmup_runs"].append(r)
+                result["runs"].append(r)
+
+            for i in range(args.repeats):
+                tag = f"m{i+1}_{args.tag}_{time.time_ns()}" if args.disable_prefix_reuse else ""
+                prompt = build_protocol_prompt(spec["target_input_tokens"], run_tag=tag)
+                r = run_chat_request(
+                    args.port,
+                    f"run{i+1}_{args.scenario}",
+                    prompt,
+                    max_tokens=spec["output_tokens"],
+                    temperature=0.0,
+                    seed=args.seed,
+                    cache_prompt=False if args.disable_prefix_reuse else None,
+                    timeout_s=args.request_timeout,
+                )
+                r["phase"] = "measured"
+                result["measured_runs"].append(r)
+                result["runs"].append(r)
+
+            result["summary"] = compute_protocol_summary(result["measured_runs"])
+        elif args.mode in ("full", "quick"):
             result["runs"].append(
                 run_chat_request(
                     args.port,
@@ -263,6 +776,7 @@ def main() -> int:
                     "Explain step by step how PCIe bandwidth and VRAM caching affect Mixture-of-Experts LLM inference latency and throughput.",
                     max_tokens=512,
                     temperature=0.7,
+                    timeout_s=args.request_timeout,
                 )
             )
             result["runs"].append(
@@ -272,9 +786,10 @@ def main() -> int:
                     "Design a C++20 memory manager for heterogeneous multi-GPU LLM inference over PCIe 3.0 x16 and PCIe 3.0 x1 risers, explaining KV cache streaming, expert pinning, and OOM fallback.",
                     max_tokens=512,
                     temperature=0.7,
+                    timeout_s=args.request_timeout,
                 )
             )
-        if args.mode == "full":
+        if file_prompt is None and args.mode == "full":
             result["runs"].append(
                 run_chat_request(
                     args.port,
@@ -282,9 +797,10 @@ def main() -> int:
                     build_long_prompt_7k(),
                     max_tokens=256,
                     temperature=0.7,
+                    timeout_s=args.request_timeout,
                 )
             )
-        if args.mode == "needle16k":
+        if file_prompt is None and args.mode == "needle16k":
             result["runs"].append(
                 run_chat_request(
                     args.port,
@@ -293,28 +809,46 @@ def main() -> int:
                     max_tokens=192,
                     temperature=0.0,
                     needle_expected="ZETA-7391-OMEGA",
+                    timeout_s=args.request_timeout,
                 )
             )
 
         result["vram_after_runs"] = query_vram_mib()
         result["status"] = "ok"
+        result["error_category"] = "none"
+        result["exit_code"] = 0
     except Exception as e:
-        result["error"] = str(e)
-        print(f"ERROR: {e}", file=sys.stderr, flush=True)
+        caught_exc = e
     finally:
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        sampler.stop()
+        if proc is not None:
+            proc_rc = terminate_process(proc)
         log_f.close()
+        result["port_released"] = wait_for_port_free(host, args.port, timeout_s=10.0)
+        result.update(sampler.summary())
+
+    log_text = ""
+    try:
+        log_text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    result["placement_verification"] = parse_placement_from_log(log_text)
+
+    if caught_exc is not None:
+        category, message = classify_error(caught_exc, proc_rc, log_text)
+        result["status"] = "error"
+        result["error_category"] = category
+        result["exit_code"] = proc_rc if (proc_rc is not None and proc_rc != 0) else 1
+        result["error"] = message
+        print(f"ERROR [{category}]: {message}", file=sys.stderr, flush=True)
 
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
-    print(f"Saved: {json_path} (status={result['status']})", flush=True)
-    return 0 if result["status"] == "ok" else 1
+    print(
+        f"Saved: {json_path} (status={result['status']}, category={result['error_category']}, port_released={result['port_released']})",
+        flush=True,
+    )
+    return 0 if result["status"] == "ok" else (result["exit_code"] or 1)
 
 
 if __name__ == "__main__":

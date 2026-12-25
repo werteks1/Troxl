@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/bench_server_e2e.py (pure stdlib)."""
+
+import importlib.util
+import http.server
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "bench_server_e2e.py"
+spec = importlib.util.spec_from_file_location("bench_server_e2e", SCRIPT_PATH)
+assert spec and spec.loader
+bench = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bench)
+
+
+class BenchE2ETests(unittest.TestCase):
+    def test_classify_error_categories(self):
+        cat, msg = bench.classify_error(
+            RuntimeError("llama-server exited prematurely with code 1"),
+            1,
+            "ggml_backend_cuda_buffer_type_alloc_buffer: failed to allocate buffer of size 1024 MiB\nCUDA error: out of memory",
+        )
+        self.assertEqual(cat, "oom")
+        self.assertIn("Out of memory", msg)
+
+        cat, _ = bench.classify_error(
+            RuntimeError("exited"),
+            1,
+            "error: couldn't bind HTTP server socket: Address already in use",
+        )
+        self.assertEqual(cat, "port_in_use")
+
+        cat, _ = bench.classify_error(
+            RuntimeError("exited"),
+            1,
+            "error: invalid argument: --moe-cache-magic",
+        )
+        self.assertEqual(cat, "unsupported_flag")
+
+        cat, _ = bench.classify_error(
+            RuntimeError("exited"),
+            1,
+            "llama_model_load: failed to load model from '/bad/model.gguf'",
+        )
+        self.assertEqual(cat, "model_error")
+
+        cat, _ = bench.classify_error(
+            TimeoutError("llama-server did not become healthy within 10s"),
+            None,
+            "loading model...",
+        )
+        self.assertEqual(cat, "timeout")
+
+        cat, _ = bench.classify_error(
+            RuntimeError("unexpected crash"),
+            139,
+            "segmentation fault",
+        )
+        self.assertEqual(cat, "unknown")
+
+    def test_port_in_use_probe_and_cli_rejection(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        try:
+            self.assertTrue(bench.check_port_in_use("127.0.0.1", port))
+            self.assertFalse(bench.wait_for_port_free("127.0.0.1", port, timeout_s=0.3))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT_PATH),
+                        "--tag",
+                        "port_busy_test",
+                        "--model",
+                        "/nonexistent.gguf",
+                        "--server-bin",
+                        "/nonexistent/llama-server",
+                        "--port",
+                        str(port),
+                        "--results-dir",
+                        tmpdir,
+                        "--mode",
+                        "quick",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, bench.PORT_IN_USE_EXIT_CODE)
+                out_json = Path(tmpdir) / "e2e_port_busy_test.json"
+                self.assertTrue(out_json.exists())
+                data = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(data["status"], "error")
+                self.assertEqual(data["error_category"], "port_in_use")
+                self.assertEqual(data["exit_code"], bench.PORT_IN_USE_EXIT_CODE)
+                self.assertFalse(data["port_released"])
+        finally:
+            srv.close()
+
+        self.assertTrue(bench.wait_for_port_free("127.0.0.1", port, timeout_s=2.0))
+
+    def test_compute_protocol_summary_skips_missing(self):
+        runs = [
+            {"ttft_ms": 100.0, "server_prompt_tok_s": 500.0, "server_decode_tok_s": 50.0, "total_time_s": 5.0},
+            {"ttft_ms": None, "server_prompt_tok_s": 600.0, "server_decode_tok_s": 54.0, "total_time_s": 4.0},
+            {"ttft_ms": 140.0, "server_prompt_tok_s": None, "server_decode_tok_s": None, "decode_tok_s_client": 52.0, "total_time_s": 6.0},
+        ]
+        summary = bench.compute_protocol_summary(runs)
+        self.assertEqual(summary["measured_count"], 3)
+        self.assertEqual(summary["ttft_ms_median"], 120.0)
+        self.assertEqual(summary["prefill_tok_s_median"], 550.0)
+        self.assertEqual(summary["decode_tok_s_median"], 52.0)
+        self.assertEqual(summary["total_time_s_median"], 5.0)
+
+    def test_parse_placement_from_log(self):
+        sample_log = (
+            "ggml_cuda_init: found 2 CUDA devices:\n"
+            "  Device 0: NVIDIA GeForce RTX 2060 SUPER (CUDA0)\n"
+            "  Device 1: NVIDIA GeForce GTX 1660 Ti (CUDA1)\n"
+            "load_tensors: offloaded 42/42 layers to GPU\n"
+            "llama_kv_cache:      CUDA0 KV buffer size = 160.00 MiB\n"
+            "llama_context:      CUDA0 compute buffer size = 312.00 MiB\n"
+            "moe-cache: allocated 3520 MiB across 1760 slots\n"
+        )
+        parsed = bench.parse_placement_from_log(sample_log)
+        self.assertEqual(parsed["offloaded_layers"], "offloaded 42/42 layers to GPU")
+        self.assertEqual(parsed["active_cuda_devices"], ["CUDA0", "CUDA1"])
+        self.assertEqual(len(parsed["moe_cache_lines"]), 1)
+        self.assertEqual(len(parsed["kv_buffer_lines"]), 1)
+        self.assertEqual(len(parsed["compute_buffer_lines"]), 1)
+
+    def test_build_protocol_prompt_determinism_and_tags(self):
+        p1 = bench.build_protocol_prompt(1024, run_tag="abc")
+        p2 = bench.build_protocol_prompt(1024, run_tag="abc")
+        p3 = bench.build_protocol_prompt(1024, run_tag="def")
+        self.assertEqual(p1, p2)
+        self.assertNotEqual(p1, p3)
+        self.assertTrue(p1.startswith("[R:"))
+        self.assertGreater(len(p1), 4000)
+
+    def test_wall_clock_timeout_with_sse_keepalives(self):
+        stop_evt = threading.Event()
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    while not stop_evt.is_set():
+                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
+                        time.sleep(0.15)
+                except OSError:
+                    pass
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            t0 = time.perf_counter()
+            with self.assertRaises(TimeoutError):
+                bench.run_chat_request(port, "keepalive_timeout", "hello", max_tokens=16, timeout_s=1)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 3.0)
+        finally:
+            stop_evt.set()
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
