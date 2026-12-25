@@ -567,6 +567,22 @@ PlanResult PlacementPlanner::plan(
                 /*batch_size=*/is_256k ? 1024U : 4096U, q4_dtk, q4_dtv);
             if (goal == "long-context") {
                 if (is_256k) {
+                    auto c_q4kv_2048 = make_moe_cache_candidate(
+                        "moe_cache_kv_q4_q4_ub2048", "q4_0", "q4_0", 0.95, 2048U,
+                        /*use_fit_flag=*/true, /*enable_mtp=*/meta.has_mtp,
+                        /*batch_size=*/2048U, q4_dtk, q4_dtv);
+                    if (c_q4kv_2048.estimated_memory.fits_vram &&
+                        c_q4kv_2048.estimated_memory.max_moe_cache_bytes >= 512ULL * kMiB) {
+                        ordered.push_back(std::move(c_q4kv_2048));
+                    } else {
+                        RejectedCandidate rej;
+                        rej.name = c_q4kv_2048.name;
+                        rej.reason = c_q4kv_2048.estimated_memory.rejection_reason.empty()
+                                         ? "Insufficient MoE cache headroom (< 512 MiB) for ub=2048 at 256K"
+                                         : c_q4kv_2048.estimated_memory.rejection_reason;
+                        rej.estimated_memory = std::move(c_q4kv_2048.estimated_memory);
+                        result.rejected.push_back(std::move(rej));
+                    }
                     ordered.push_back(std::move(c_q4kv));
                     ordered.push_back(std::move(c_q4v));
                 } else {

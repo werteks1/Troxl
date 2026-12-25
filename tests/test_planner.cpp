@@ -730,6 +730,14 @@ int main() {
             {16384,  512, "q8_0", "q8_0", "f16",  "f16",  true,  325,  284, 4002},
             {262144, 128, "q4_0", "q4_0", "f16",  "f16",  false, 1868, 719, 2063},
             {262144, 128, "q4_0", "q4_0", "q4_0", "q4_0", true,  2053, 719, 1839},
+            // P2.6 256K ubatch sweep points (ub=64..2048, draft q4_0)
+            {262144, 64,   "q4_0", "q4_0", "q4_0", "q4_0", true, 2053, 705, 1853},
+            {262144, 256,  "q4_0", "q4_0", "q4_0", "q4_0", true, 2053, 746, 1812},
+            {262144, 512,  "q4_0", "q4_0", "q4_0", "q4_0", true, 2053, 802, 1756},
+            {262144, 768,  "q4_0", "q4_0", "q4_0", "q4_0", true, 2053, 859, 1672},
+            {262144, 1024, "q4_0", "q4_0", "q4_0", "q4_0", true, 2053, 917, 1615},
+            {262144, 1536, "q4_0", "q4_0", "q4_0", "q4_0", true, 2053, 1031, 1506},
+            {262144, 2048, "q4_0", "q4_0", "q4_0", "q4_0", true, 2053, 1146, 1391},
         };
 
         for (const auto& pp : probes) {
@@ -765,6 +773,16 @@ int main() {
             EXPECT_EQ(gb.required_bytes(), manual_sum);
             EXPECT_EQ(gb.reserve_bytes, 512ULL * kMiB);
         }
+
+        // Real qwen4exp on RTX 2060S at 256K long-context selects ub=2048, b=2048, draft q4_0 first.
+        const auto q4_plan_256k =
+            engine::scheduler::PlacementPlanner::plan(q4, {rtx_p2}, cpu, 262144, "long-context");
+        EXPECT_TRUE(!q4_plan_256k.candidates.empty());
+        EXPECT_EQ(q4_plan_256k.candidates[0].name, "moe_cache_kv_q4_q4_ub2048");
+        EXPECT_EQ(q4_plan_256k.candidates[0].ubatch_size, 2048U);
+        EXPECT_EQ(q4_plan_256k.candidates[0].batch_size, 2048U);
+        EXPECT_EQ(q4_plan_256k.candidates[0].draft_cache_type_k, "q4_0");
+        EXPECT_EQ(q4_plan_256k.candidates[0].draft_cache_type_v, "q4_0");
 
         // Missing SSM dims must emit explicit fallback warning
         engine::model::ModelMetadata partial_hybrid = q4;

@@ -215,14 +215,18 @@ std::uint64_t MemoryManager::estimate_compute_scratch_bytes(const model::ModelMe
                                                             bool enable_mtp) {
     if (meta.indexer_key_length > 0 && meta.indexer_head_count > 0) {
         // First-principles QSA indexer scoring buffer: ubatch * indexer_n_head * sizeof(float) * ctx
-        // Calibrated base from 16K ub=128 (228 MiB) & ub=512 (284 MiB); validated on hold-out 32K/128K.
+        // Calibrated base from 16K ub=128 (228 MiB) & ub=512 (284 MiB); extra ctx-dependent ub slope
+        // calibrated across 256K ub=64..2048 (705..1146 MiB, +0.2224 MiB/ub vs +0.1458 MiB/ub at 16K).
+        const double extra_ub_slope =
+            (context_size > 16384 && meta.indexer_kpool_ratio > 0)
+                ? (0.0766 * std::clamp(static_cast<double>(context_size - 16384ULL) / 245760.0, 0.0, 1.0))
+                : 0.0;
+        const double ub_slope = (56.0 / 384.0) + extra_ub_slope;
         const double base_ub_mib =
-            (ubatch_size >= 128)
-                ? (196.0 + static_cast<double>(ubatch_size - 128U) * (56.0 / 384.0))
+            (ubatch_size >= 128 || extra_ub_slope > 0.0)
+                ? (196.0 + (static_cast<double>(ubatch_size) - 128.0) * ub_slope)
                 : (98.0 + 98.0 * (static_cast<double>(ubatch_size) / 128.0));
-        // Pool/mask buffer scales linearly with context; ub=128->512 delta at 16K is captured in base_ub_mib.
-        // Hold-out 32K/128K validated within 0-2 MiB; ub!=128 at 256K will be checked in Section 2 ubatch sweep.
-        const double idx_eff_ub = static_cast<double>(std::min<std::uint32_t>(ubatch_size, 128U));
+        const double idx_eff_ub = 128.0;
         const double idx_score_mib =
             (idx_eff_ub * static_cast<double>(meta.indexer_head_count) *
              4.0 * static_cast<double>(context_size)) /
