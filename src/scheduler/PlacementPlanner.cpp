@@ -151,6 +151,13 @@ nlohmann::json PlacementConfig::to_json() const {
     };
 }
 
+std::string PlacementConfig::canonical_signature() const {
+    nlohmann::json j = to_json();
+    j.erase("name");
+    // nlohmann::json stores object keys sorted deterministically.
+    return j.dump();
+}
+
 PlacementConfig PlacementConfig::from_json(const nlohmann::json& j) {
     PlacementConfig c;
     c.name = j.value("name", "");

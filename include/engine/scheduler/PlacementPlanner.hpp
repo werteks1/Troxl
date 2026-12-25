@@ -47,6 +47,7 @@ struct PlacementConfig {
 
     std::vector<std::string> to_llama_server_args() const;
     nlohmann::json to_json() const;
+    std::string canonical_signature() const;
     static PlacementConfig from_json(const nlohmann::json& j);
 };
 

@@ -241,10 +241,12 @@ int cmd_tune(const std::string& model_path, const engine::optimizer::TuneOptions
         const auto gpus = engine::hardware::GPUDiscovery::discover();
         const auto meta = engine::model::ModelInspector::inspect(model_path);
 
-        const auto best = engine::optimizer::AutoTuner::tune(model_path, meta, gpus, cpu, opts);
+        const auto report = engine::optimizer::AutoTuner::tune_with_runner(model_path, meta, gpus, cpu, opts);
+        const auto& best = report.best;
         std::cout << "=== AutoTuner Result ===\n";
         std::cout << "Profile Key: " << best.profile_key << "\n";
-        std::cout << "Winner:      " << best.config.name << " (" << best.config.strategy << ")\n";
+        std::cout << "Winner:      " << (best.metrics.ok || opts.dry_run ? best.config.name : "(none)")
+                  << " (" << best.config.strategy << ")\n";
         if (opts.dry_run) {
             std::cout << "Dry-run:     yes (no benchmarks executed)\n";
         } else if (best.metrics.ok) {
@@ -257,7 +259,13 @@ int cmd_tune(const std::string& model_path, const engine::optimizer::TuneOptions
             std::cout << "Prompt:      " << best.metrics.prompt_tok_s << " tok/s\n";
             std::cout << "VRAM Used:   " << best.metrics.vram_used_mib << " MiB\n";
         } else {
-            std::cout << "Status:      FAILED (" << best.metrics.error << ")\n";
+            std::cout << "Status:      FAILED ["
+                      << engine::optimizer::error_category_to_string(best.metrics.error_category)
+                      << ", exit=" << best.metrics.exit_code << "] "
+                      << best.metrics.error << "\n";
+        }
+        if (!report.attempt_log_path.empty()) {
+            std::cout << "Attempt Log: " << report.attempt_log_path << "\n";
         }
         std::cout << "Args:        " << join_args(best.config.to_llama_server_args()) << "\n";
         return (opts.dry_run || best.metrics.ok) ? 0 : 1;

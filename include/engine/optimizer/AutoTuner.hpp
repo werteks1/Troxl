@@ -6,19 +6,56 @@
 #include "engine/scheduler/PlacementPlanner.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace engine::optimizer {
 
+enum class ErrorCategory {
+    None,
+    Oom,
+    Timeout,
+    PortInUse,
+    UnsupportedFlag,
+    ModelError,
+    Unknown,
+};
+
+std::string error_category_to_string(ErrorCategory cat);
+ErrorCategory error_category_from_string(const std::string& s);
+
 struct TuneMetrics {
     bool ok = false;
+    ErrorCategory error_category = ErrorCategory::None;
+    int exit_code = 0;
     double cold_decode_tok_s = 0.0;
     double warm_decode_tok_s = 0.0;
     double prompt_tok_s = 0.0;
+    double ttft_ms = 0.0;
+    bool has_ttft = false;
+    double total_time_s = 0.0;
+    bool has_total_time = false;
     int vram_used_mib = 0;
+    std::vector<int> peak_vram_by_gpu_mib;
+    int peak_ram_mib = 0;
+    std::string workload_id;
+    std::string cache_type_k;
+    std::string cache_type_v;
     std::string error;
+};
+
+struct TuneAttempt {
+    int attempt_index = 0;
+    std::string candidate_name;
+    bool is_oom_fallback = false;
+    std::string config_signature;
+    scheduler::PlacementConfig config;
+    TuneMetrics metrics;
+    bool eligible = false;
+    double score = 0.0;
+    std::string reject_reason;
 };
 
 struct SavedProfile {
@@ -33,6 +70,14 @@ struct SavedProfile {
     TuneMetrics metrics;
 };
 
+struct TuneReport {
+    SavedProfile best;
+    std::vector<TuneAttempt> attempts;
+    std::string runner_up_name;
+    std::string selection_reason;
+    std::string attempt_log_path;
+};
+
 struct TuneOptions {
     std::uint64_t context_size = 16384;
     std::string goal = "performance";
@@ -44,8 +89,14 @@ struct TuneOptions {
     std::string results_dir = "results";
     int port = 8081;
     int max_candidates = 2;
+    int max_oom_retries = 3;
     bool dry_run = false;
 };
+
+using CandidateRunnerFn = std::function<TuneMetrics(const std::string&,
+                                                    const scheduler::PlacementConfig&,
+                                                    const std::string&,
+                                                    const TuneOptions&)>;
 
 class AutoTuner {
 public:
@@ -60,6 +111,13 @@ public:
 
     static std::string save_profile(const std::string& profiles_dir,
                                     const SavedProfile& profile);
+
+    static TuneReport tune_with_runner(const std::string& model_path,
+                                       const model::ModelMetadata& meta,
+                                       const std::vector<hardware::GpuInfo>& gpus,
+                                       const hardware::CpuInfo& cpu,
+                                       const TuneOptions& opts,
+                                       CandidateRunnerFn runner = nullptr);
 
     static SavedProfile tune(const std::string& model_path,
                              const model::ModelMetadata& meta,
