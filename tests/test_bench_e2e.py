@@ -253,6 +253,67 @@ class BenchE2ETests(unittest.TestCase):
         self.assertIsNone(empty_mtp["acceptance_rate"])
         self.assertIsNone(empty_mtp["mean_len_avg"])
 
+    def test_soak_schedule_summary_and_stream_cancel(self):
+        sched = bench.build_soak_schedule(100)
+        self.assertEqual(len(sched), 100)
+        probes = [x for x in sched if x["label"] == "control_probe"]
+        self.assertEqual([x["idx"] for x in probes], [1, 20, 40, 60, 80, 100])
+        self.assertEqual(sched[1]["target_tokens"], 4096)
+        self.assertEqual(sched[2]["target_tokens"], 12000)
+        self.assertEqual(sched[3]["target_tokens"], 1024)
+
+        summary = bench.summarize_soak_results(
+            [
+                {"req_idx": 0, "ram_used_mib": 24000, "proc_vram_mib": 7200, "card_vram_mib": 7400, "gpu_temp_c": 40.0},
+                {"req_idx": 50, "ram_used_mib": 24100, "proc_vram_mib": 7380, "card_vram_mib": 7580, "gpu_temp_c": 58.0},
+                {"req_idx": 100, "ram_used_mib": 24120, "proc_vram_mib": 7390, "card_vram_mib": 7590, "gpu_temp_c": 61.0},
+            ],
+            [
+                {"ttft_ms": 2200.0, "server_decode_tok_s": 46.0},
+                {"ttft_ms": 2230.0, "server_decode_tok_s": 45.5},
+            ],
+            errors=0,
+            requested=100,
+            completed=100,
+        )
+        self.assertEqual(summary["temp_max_c"], 61.0)
+        self.assertEqual(summary["ram_max_mib"], 24120)
+        self.assertEqual(summary["proc_vram_max_mib"], 7390)
+        self.assertEqual(summary["control_probe_count"], 2)
+        self.assertEqual(summary["control_ttft_last_ms"], 2230.0)
+
+        class StreamHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    for i in range(20):
+                        chunk = {"choices": [{"delta": {"content": f"t{i} "}}]}
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        time.sleep(0.01)
+                except OSError:
+                    pass
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StreamHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            res = bench.run_stream_cancel_probe(port, min_chunks=3, timeout_s=5)
+            self.assertTrue(res["aborted_mid_stream"])
+            self.assertEqual(res["chunks_before_cancel"], 3)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_finish_reason_and_multi_expected_answers(self):
         class MockSSEHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):

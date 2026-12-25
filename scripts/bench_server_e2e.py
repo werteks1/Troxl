@@ -841,6 +841,203 @@ def run_chat_request(
     return res
 
 
+def query_gpu_temp_c() -> float | None:
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        for line in out.splitlines():
+            line = line.strip()
+            if line:
+                return float(line)
+    except Exception:
+        return None
+    return None
+
+
+def sample_boundary(pid: int | None, req_idx: int, label: str, error_count: int, t0: float) -> dict:
+    gpus = query_all_gpus_vram_mib()
+    return {
+        "req_idx": req_idx,
+        "label": label,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+        "proc_vram_mib": query_process_vram_mib(pid),
+        "card_vram_mib": gpus[0]["used_mib"] if gpus else None,
+        "ram_used_mib": query_ram_used_mib(),
+        "gpu_temp_c": query_gpu_temp_c(),
+        "error_count": error_count,
+    }
+
+
+def build_soak_schedule(n_requests: int) -> list[dict]:
+    """Deterministic mix of 1K/4K/12K requests with fixed control probes at 1 and every 20th slot."""
+    lengths = [1024, 4096, 12000]
+    schedule = []
+    for i in range(1, max(0, n_requests) + 1):
+        is_probe = (i == 1 or i % 20 == 0)
+        if is_probe:
+            schedule.append({"idx": i, "label": "control_probe", "target_tokens": 1024, "max_tokens": 128})
+        else:
+            tok = lengths[(i - 1) % len(lengths)]
+            schedule.append({"idx": i, "label": f"mix_{tok}", "target_tokens": tok, "max_tokens": 128})
+    return schedule
+
+
+def summarize_soak_results(
+    boundaries: list[dict],
+    control_probes: list[dict],
+    errors: int,
+    requested: int,
+    completed: int,
+) -> dict:
+    def _vals(rows: list[dict], key: str) -> list[float]:
+        return [float(r[key]) for r in rows if r.get(key) is not None]
+
+    temps = _vals(boundaries, "gpu_temp_c")
+    rams = _vals(boundaries, "ram_used_mib")
+    pvrams = _vals(boundaries, "proc_vram_mib")
+    cvrams = _vals(boundaries, "card_vram_mib")
+    mid_b = boundaries[len(boundaries) // 2] if boundaries else {}
+    start_b = boundaries[0] if boundaries else {}
+    end_b = boundaries[-1] if boundaries else {}
+    probe_ttft = _vals(control_probes, "ttft_ms")
+    probe_tg = _vals(control_probes, "server_decode_tok_s")
+    return {
+        "requested": requested,
+        "completed": completed,
+        "errors": errors,
+        "start_boundary": start_b,
+        "mid_boundary": mid_b,
+        "end_boundary": end_b,
+        "temp_min_c": min(temps) if temps else None,
+        "temp_max_c": max(temps) if temps else None,
+        "ram_min_mib": int(min(rams)) if rams else None,
+        "ram_max_mib": int(max(rams)) if rams else None,
+        "proc_vram_min_mib": int(min(pvrams)) if pvrams else None,
+        "proc_vram_max_mib": int(max(pvrams)) if pvrams else None,
+        "card_vram_min_mib": int(min(cvrams)) if cvrams else None,
+        "card_vram_max_mib": int(max(cvrams)) if cvrams else None,
+        "control_probe_count": len(control_probes),
+        "control_ttft_first_ms": probe_ttft[0] if probe_ttft else None,
+        "control_ttft_last_ms": probe_ttft[-1] if probe_ttft else None,
+        "control_ttft_min_ms": min(probe_ttft) if probe_ttft else None,
+        "control_ttft_max_ms": max(probe_ttft) if probe_ttft else None,
+        "control_decode_first_tok_s": probe_tg[0] if probe_tg else None,
+        "control_decode_last_tok_s": probe_tg[-1] if probe_tg else None,
+        "control_decode_min_tok_s": min(probe_tg) if probe_tg else None,
+        "control_decode_max_tok_s": max(probe_tg) if probe_tg else None,
+    }
+
+
+def run_soak_suite(
+    port: int,
+    pid: int | None,
+    n_requests: int,
+    seed: int,
+    request_timeout: int,
+) -> dict:
+    t0 = time.perf_counter()
+    schedule = build_soak_schedule(n_requests)
+    boundaries = [sample_boundary(pid, 0, "after_load", 0, t0)]
+    control_probes = []
+    errors = 0
+    completed = 0
+    fixed_probe_prompt = build_protocol_prompt(1024, run_tag="soak_fixed_control_v1")
+
+    for item in schedule:
+        idx = item["idx"]
+        label = item["label"]
+        prompt = (
+            fixed_probe_prompt
+            if label == "control_probe"
+            else build_protocol_prompt(item["target_tokens"], run_tag=f"soak_{idx}_{seed}")
+        )
+        try:
+            r = run_chat_request(
+                port,
+                f"soak_{idx:03d}_{label}",
+                prompt,
+                max_tokens=item["max_tokens"],
+                temperature=0.0,
+                seed=seed,
+                cache_prompt=False,
+                timeout_s=request_timeout,
+            )
+            completed += 1
+            if label == "control_probe":
+                control_probes.append(r)
+        except Exception as exc:
+            errors += 1
+            print(f"[soak_{idx:03d}_{label}] ERROR: {type(exc).__name__}: {exc}", flush=True)
+        b = sample_boundary(pid, idx, label, errors, t0)
+        boundaries.append(b)
+        if idx == 1 or idx % 10 == 0 or idx == n_requests or label == "control_probe":
+            print(
+                f"SOAK_PROGRESS {idx}/{n_requests} ok={completed} err={errors} "
+                f"elapsed={b['elapsed_s']}s ram={b['ram_used_mib']}MiB "
+                f"proc={b['proc_vram_mib']}MiB card={b['card_vram_mib']}MiB temp={b['gpu_temp_c']}C",
+                flush=True,
+            )
+
+    return {
+        "requested": n_requests,
+        "completed": completed,
+        "errors": errors,
+        "boundaries": boundaries,
+        "control_probes": control_probes,
+        "summary": summarize_soak_results(boundaries, control_probes, errors, n_requests, completed),
+    }
+
+
+def run_stream_cancel_probe(port: int, min_chunks: int = 3, timeout_s: int = 60) -> dict:
+    """Open an SSE completion stream, consume min_chunks token deltas, then abort the socket mid-stream."""
+    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    payload = {
+        "model": "local-model",
+        "messages": [{"role": "user", "content": "Write a detailed step-by-step explanation of PCIe DMA caching spanning many paragraphs."}],
+        "max_tokens": 512,
+        "temperature": 0.0,
+        "seed": 42,
+        "cache_prompt": False,
+        "stream": True,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    chunks = 0
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            body = line[5:].strip()
+            if body == "[DONE]":
+                break
+            obj = json.loads(body)
+            choices = obj.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                if delta.get("content") or delta.get("reasoning_content"):
+                    chunks += 1
+                    if chunks >= min_chunks:
+                        break
+    return {
+        "chunks_before_cancel": chunks,
+        "aborted_mid_stream": chunks >= min_chunks,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+
+
 def terminate_process(proc: subprocess.Popen, sigint_timeout: float = 10.0, sigterm_timeout: float = 5.0) -> int | None:
     if proc.poll() is not None:
         return proc.returncode
@@ -872,10 +1069,11 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8081, help="Server port (default: 8081)")
     parser.add_argument(
         "--mode",
-        choices=["full", "quick", "needle16k", "protocol", "probe_memory", "qa_check"],
+        choices=["full", "quick", "needle16k", "protocol", "probe_memory", "qa_check", "soak", "lifecycle_check"],
         default="full",
         help="Benchmark suite mode",
     )
+    parser.add_argument("--soak-requests", type=int, default=100, help="Number of requests for --mode soak (default: 100)")
     parser.add_argument(
         "--scenario",
         choices=list(PROTOCOL_SCENARIOS.keys()),
@@ -931,6 +1129,8 @@ def main() -> int:
         parser.error("--warmup must be >= 0 and --repeats must be >= 1")
     if args.custom_input_tokens < 0 or args.output_tokens < 0:
         parser.error("--custom-input-tokens and --output-tokens must be >= 0")
+    if args.soak_requests < 1:
+        parser.error("--soak-requests must be >= 1")
 
     child_env = os.environ.copy()
     applied_env = {}
@@ -1178,6 +1378,59 @@ def main() -> int:
                     qa_passed += 1
                 result["runs"].append(r)
             result["qa_summary"] = {"passed": qa_passed, "total": len(QA_CHECK_SUITE)}
+        if file_prompt is None and args.mode == "soak":
+            soak_res = run_soak_suite(
+                args.port,
+                proc.pid if proc is not None else None,
+                args.soak_requests,
+                args.seed,
+                args.request_timeout,
+            )
+            result["soak"] = soak_res
+            result["summary"] = soak_res["summary"]
+            if soak_res["errors"] > 0:
+                raise RuntimeError(f"Soak test recorded {soak_res['errors']} request error(s)")
+        if file_prompt is None and args.mode == "lifecycle_check":
+            cancel_res = run_stream_cancel_probe(args.port, min_chunks=3, timeout_s=min(args.request_timeout, 120))
+            time.sleep(1.0)
+            after_cancel = run_chat_request(
+                args.port,
+                "post_cancel_recovery",
+                "Reply with OK only.",
+                max_tokens=64,
+                temperature=0.0,
+                seed=args.seed,
+                cache_prompt=False,
+                timeout_s=min(args.request_timeout, 120),
+            )
+            rc1 = terminate_process(proc)
+            proc = None
+            port_free_1 = wait_for_port_free(host, args.port, timeout_s=10.0)
+            proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env=child_env)
+            sampler.set_pid(proc.pid)
+            load2_s = wait_for_health(args.port, proc, timeout_s=args.startup_timeout)
+            after_restart = run_chat_request(
+                args.port,
+                "post_restart_reload",
+                "Reply with READY only.",
+                max_tokens=64,
+                temperature=0.0,
+                seed=args.seed,
+                cache_prompt=False,
+                timeout_s=min(args.request_timeout, 120),
+            )
+            result["lifecycle"] = {
+                "load1_s": load_s,
+                "cancel_probe": cancel_res,
+                "post_cancel_ok": bool(after_cancel.get("completion_tokens")),
+                "stop1_rc": rc1,
+                "port_released_after_stop1": port_free_1,
+                "load2_s": load2_s,
+                "post_restart_ok": bool(after_restart.get("completion_tokens")),
+            }
+            result["runs"].extend([after_cancel, after_restart])
+            if not (cancel_res["aborted_mid_stream"] and port_free_1 and result["lifecycle"]["post_cancel_ok"] and result["lifecycle"]["post_restart_ok"]):
+                raise RuntimeError(f"Lifecycle check failed: {result['lifecycle']}")
 
         result["vram_after_runs"] = query_vram_mib()
         result["status"] = "ok"
