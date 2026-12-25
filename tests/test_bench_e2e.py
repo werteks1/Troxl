@@ -119,9 +119,36 @@ class BenchE2ETests(unittest.TestCase):
         summary = bench.compute_protocol_summary(runs)
         self.assertEqual(summary["measured_count"], 3)
         self.assertEqual(summary["ttft_ms_median"], 120.0)
+        self.assertEqual(summary["ttft_ms_min"], 100.0)
+        self.assertEqual(summary["ttft_ms_max"], 140.0)
         self.assertEqual(summary["prefill_tok_s_median"], 550.0)
+        self.assertEqual(summary["prefill_tok_s_min"], 500.0)
+        self.assertEqual(summary["prefill_tok_s_max"], 600.0)
         self.assertEqual(summary["decode_tok_s_median"], 52.0)
+        self.assertEqual(summary["decode_tok_s_min"], 50.0)
+        self.assertEqual(summary["decode_tok_s_max"], 54.0)
         self.assertEqual(summary["total_time_s_median"], 5.0)
+        self.assertEqual(summary["total_time_s_min"], 4.0)
+        self.assertEqual(summary["total_time_s_max"], 6.0)
+
+    def test_parse_fit_breakdown_from_log(self):
+        log = (
+            "0.01.268.847 I common_moe_cache_fit:   --moe-cache-mib        : 1380 "
+            "(7559 free - 2362 model - 2513 context - 719 compute - 512 margin - 72, "
+            "at most the 21200 MiB of host weights)\n"
+        )
+        fb = bench.parse_fit_breakdown_from_log(log)
+        self.assertEqual(fb["moe_cache_mib"], 1380)
+        self.assertEqual(fb["free_mib"], 7559)
+        self.assertEqual(fb["model_mib"], 2362)
+        self.assertEqual(fb["context_mib"], 2513)
+        self.assertEqual(fb["compute_mib"], 719)
+        self.assertEqual(fb["margin_mib"], 512)
+        self.assertEqual(fb["overhead_mib"], 72)
+
+        empty = bench.parse_fit_breakdown_from_log("no fit line here")
+        self.assertIsNone(empty["moe_cache_mib"])
+        self.assertIsNone(empty["context_mib"])
 
     def test_parse_placement_from_log(self):
         sample_log = (
@@ -148,6 +175,14 @@ class BenchE2ETests(unittest.TestCase):
         self.assertNotEqual(p1, p3)
         self.assertTrue(p1.startswith("[R:"))
         self.assertGreater(len(p1), 4000)
+        p_cal = bench.build_protocol_prompt(
+            1024,
+            run_tag="abc",
+            calibration_fact="CODE=ORION-8421-GAMMA",
+            question_override="What is CODE?",
+        )
+        self.assertIn("CODE=ORION-8421-GAMMA", p_cal)
+        self.assertTrue(p_cal.endswith("What is CODE?"))
 
     def test_wall_clock_timeout_with_sse_keepalives(self):
         stop_evt = threading.Event()

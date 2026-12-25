@@ -122,13 +122,24 @@ def build_needle_16k_prompt() -> str:
     )
 
 
-def build_protocol_prompt(target_tokens: int, run_tag: str = "") -> str:
+def build_protocol_prompt(
+    target_tokens: int,
+    run_tag: str = "",
+    calibration_fact: str = "",
+    question_override: str = "",
+) -> str:
     """Deterministic prompt generator targeting an approximate input token budget."""
     short_tag = hashlib.sha1(run_tag.encode("utf-8")).hexdigest()[:8] if run_tag else ""
     header = f"[R:{short_tag}] " if short_tag else ""
+    if calibration_fact:
+        header += f"{calibration_fact.strip()}\n\n"
     question = (
-        "\n\nSummarize the key hardware bottlenecks and memory trade-offs described above "
-        "in structured bullet points with concrete numbers."
+        f"\n\n{question_override.strip()}"
+        if question_override
+        else (
+            "\n\nSummarize the key hardware bottlenecks and memory trade-offs described above "
+            "in structured bullet points with concrete numbers."
+        )
     )
     unit_phrases = (
         "alpha beta gamma delta memory bandwidth cache latency router expert layer attention tensor "
@@ -222,6 +233,34 @@ def classify_error(
     return "unknown", _msg("Benchmark failed")
 
 
+def parse_fit_breakdown_from_log(log_text: str) -> dict:
+    """Parse common_moe_cache_fit line into structured MiB breakdown (missing fields -> None)."""
+    m = re.search(
+        r"--moe-cache-mib\s*:\s*(\d+)\s*\(\s*(\d+)\s*free\s*-\s*(\d+)\s*model\s*-\s*(\d+)\s*context\s*-\s*(\d+)\s*compute\s*-\s*(\d+)\s*margin(?:\s*-\s*(\d+))?",
+        log_text,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return {
+            "moe_cache_mib": None,
+            "free_mib": None,
+            "model_mib": None,
+            "context_mib": None,
+            "compute_mib": None,
+            "margin_mib": None,
+            "overhead_mib": None,
+        }
+    return {
+        "moe_cache_mib": int(m.group(1)),
+        "free_mib": int(m.group(2)),
+        "model_mib": int(m.group(3)),
+        "context_mib": int(m.group(4)),
+        "compute_mib": int(m.group(5)),
+        "margin_mib": int(m.group(6)),
+        "overhead_mib": int(m.group(7)) if m.group(7) is not None else None,
+    }
+
+
 def parse_placement_from_log(log_text: str) -> dict:
     """Extract GPU layer offload, active CUDA devices, and MoE cache allocations from llama-server log."""
     offload_lines = re.findall(r"(offloaded\s+\d+/\d+\s+layers[^\n]*)", log_text, flags=re.IGNORECASE)
@@ -247,7 +286,44 @@ def parse_placement_from_log(log_text: str) -> dict:
         "moe_cache_lines": moe_cache_lines,
         "kv_buffer_lines": kv_lines,
         "compute_buffer_lines": compute_lines,
+        "fit_breakdown": parse_fit_breakdown_from_log(log_text),
     }
+
+
+def query_process_vram_mib(pid: int | None) -> int | None:
+    """Return VRAM used by the specified process PID via nvidia-smi compute-apps, or None if unavailable."""
+    if not pid or pid <= 0:
+        return None
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        total_mib = 0
+        found = False
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) < 2:
+                continue
+            try:
+                app_pid = int(parts[0])
+                mem = int(parts[1])
+            except ValueError:
+                continue
+            if app_pid == pid:
+                total_mib += mem
+                found = True
+        return total_mib if found else None
+    except Exception:
+        return None
 
 
 def query_all_gpus_vram_mib() -> list[dict]:
@@ -311,13 +387,14 @@ def query_ram_used_mib() -> int:
 
 
 class TelemetrySampler:
-    """Background VRAM (per-GPU) and Host RAM peak sampler across benchmark stages."""
+    """Background VRAM (per-GPU + process PID) and Host RAM peak sampler across benchmark stages."""
 
     def __init__(self, interval_s: float = 0.25):
         self.interval_s = interval_s
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._stage = "load"
+        self._pid: int | None = None
         self._thread: threading.Thread | None = None
         self.stage_gpu_peaks: dict[str, dict[int, dict]] = {
             "load": {},
@@ -329,16 +406,29 @@ class TelemetrySampler:
             "prefill_decode": 0,
             "overall": 0,
         }
+        self.stage_process_vram_peaks: dict[str, int | None] = {
+            "load": None,
+            "prefill_decode": None,
+            "overall": None,
+        }
+
+    def set_pid(self, pid: int | None) -> None:
+        with self._lock:
+            self._pid = pid
 
     def set_stage(self, stage: str) -> None:
         with self._lock:
             self._stage = stage
             self.stage_gpu_peaks.setdefault(stage, {})
             self.stage_ram_peaks.setdefault(stage, 0)
+            self.stage_process_vram_peaks.setdefault(stage, None)
 
     def sample_once(self) -> None:
         gpus = query_all_gpus_vram_mib()
         ram_mib = query_ram_used_mib()
+        with self._lock:
+            pid = self._pid
+        proc_vram_mib = query_process_vram_mib(pid)
         with self._lock:
             for st in (self._stage, "overall"):
                 st_gpus = self.stage_gpu_peaks.setdefault(st, {})
@@ -360,6 +450,10 @@ class TelemetrySampler:
                             prev["min_free_mib"] = g["free_mib"]
                 if ram_mib > self.stage_ram_peaks.get(st, 0):
                     self.stage_ram_peaks[st] = ram_mib
+                if proc_vram_mib is not None:
+                    prev_p = self.stage_process_vram_peaks.get(st)
+                    if prev_p is None or proc_vram_mib > prev_p:
+                        self.stage_process_vram_peaks[st] = proc_vram_mib
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -385,22 +479,30 @@ class TelemetrySampler:
                 stages[st] = {
                     "gpu_peaks": [gmap[k] for k in sorted(gmap)],
                     "peak_ram_mib": self.stage_ram_peaks.get(st, 0),
+                    "peak_process_vram_mib": self.stage_process_vram_peaks.get(st),
                 }
             return {
                 "vram_peak_by_gpu_mib": [g["peak_used_mib"] for g in overall_gpus],
                 "vram_peak_by_gpu_detail": overall_gpus,
+                "peak_process_vram_mib": self.stage_process_vram_peaks.get("overall"),
                 "peak_ram_mib": self.stage_ram_peaks.get("overall", 0),
                 "vram_stages": stages,
             }
 
 
 def compute_protocol_summary(measured_runs: list[dict]) -> dict:
-    """Compute medians over measured runs, skipping missing/None metrics rather than treating them as 0."""
-    def _median(key: str) -> float | None:
-        vals = [float(r[key]) for r in measured_runs if r.get(key) is not None]
+    """Compute medians and min/max ranges over measured runs, skipping missing/None metrics."""
+    def _stats(vals: list[float]) -> tuple[float | None, float | None, float | None]:
         if not vals:
-            return None
-        return round(float(statistics.median(vals)), 3)
+            return None, None, None
+        return (
+            round(float(statistics.median(vals)), 3),
+            round(float(min(vals)), 3),
+            round(float(max(vals)), 3),
+        )
+
+    def _vals(key: str) -> list[float]:
+        return [float(r[key]) for r in measured_runs if r.get(key) is not None]
 
     def _pick_decode(r: dict) -> float | None:
         if r.get("server_decode_tok_s") is not None:
@@ -409,13 +511,25 @@ def compute_protocol_summary(measured_runs: list[dict]) -> dict:
             return float(r["decode_tok_s_client"])
         return None
 
-    decode_vals = [v for v in (_pick_decode(r) for r in measured_runs) if v is not None]
+    ttft_med, ttft_min, ttft_max = _stats(_vals("ttft_ms"))
+    pp_med, pp_min, pp_max = _stats(_vals("server_prompt_tok_s"))
+    dec_med, dec_min, dec_max = _stats([v for v in (_pick_decode(r) for r in measured_runs) if v is not None])
+    tot_med, tot_min, tot_max = _stats(_vals("total_time_s"))
+
     return {
         "measured_count": len(measured_runs),
-        "ttft_ms_median": _median("ttft_ms"),
-        "prefill_tok_s_median": _median("server_prompt_tok_s"),
-        "decode_tok_s_median": round(float(statistics.median(decode_vals)), 3) if decode_vals else None,
-        "total_time_s_median": _median("total_time_s"),
+        "ttft_ms_median": ttft_med,
+        "ttft_ms_min": ttft_min,
+        "ttft_ms_max": ttft_max,
+        "prefill_tok_s_median": pp_med,
+        "prefill_tok_s_min": pp_min,
+        "prefill_tok_s_max": pp_max,
+        "decode_tok_s_median": dec_med,
+        "decode_tok_s_min": dec_min,
+        "decode_tok_s_max": dec_max,
+        "total_time_s_median": tot_med,
+        "total_time_s_min": tot_min,
+        "total_time_s_max": tot_max,
     }
 
 
@@ -592,7 +706,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8081, help="Server port (default: 8081)")
     parser.add_argument(
         "--mode",
-        choices=["full", "quick", "needle16k", "protocol"],
+        choices=["full", "quick", "needle16k", "protocol", "probe_memory"],
         default="full",
         help="Benchmark suite mode",
     )
@@ -601,6 +715,17 @@ def main() -> int:
         choices=list(PROTOCOL_SCENARIOS.keys()),
         default="16k_short",
         help="Scenario for --mode protocol",
+    )
+    parser.add_argument("--custom-input-tokens", type=int, default=0, help="Override protocol target input token count")
+    parser.add_argument("--output-tokens", type=int, default=0, help="Override protocol output token count")
+    parser.add_argument("--calibration-fact", default="", help="Optional control fact placed at start of prompt")
+    parser.add_argument("--question", default="", help="Optional custom trailing question for protocol prompt")
+    parser.add_argument("--expect-answer", default="", help="Substring expected in model answer (checked when set)")
+    parser.add_argument(
+        "--extra-env",
+        action="append",
+        default=[],
+        help="Extra KEY=VAL environment variable passed to llama-server (repeatable)",
     )
     parser.add_argument("--warmup", type=int, default=1, help="Warmup runs for --mode protocol (default: 1)")
     parser.add_argument("--repeats", type=int, default=3, help="Measured runs for --mode protocol (default: 3)")
@@ -631,6 +756,17 @@ def main() -> int:
         parser.error("--min-prompt-tokens must be non-negative and requires --prompt-file")
     if args.warmup < 0 or args.repeats < 1:
         parser.error("--warmup must be >= 0 and --repeats must be >= 1")
+    if args.custom_input_tokens < 0 or args.output_tokens < 0:
+        parser.error("--custom-input-tokens and --output-tokens must be >= 0")
+
+    child_env = os.environ.copy()
+    applied_env = {}
+    for item in args.extra_env:
+        if "=" not in item:
+            parser.error(f"--extra-env must be KEY=VAL, got: {item}")
+        k, v = item.split("=", 1)
+        child_env[k] = v
+        applied_env[k] = v
 
     file_prompt = None
     if args.prompt_file is not None:
@@ -663,6 +799,7 @@ def main() -> int:
         "scenario": args.scenario if mode_name == "protocol" else None,
         "workload_id": f"protocol:{args.scenario}" if mode_name == "protocol" else mode_name,
         "cmd": cmd,
+        "extra_env": applied_env,
         "log_path": log_path,
         "status": "error",
         "error_category": "none",
@@ -691,13 +828,15 @@ def main() -> int:
     proc_rc: int | None = None
 
     try:
-        proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env=child_env)
+        sampler.set_pid(proc.pid)
         sampler.start()
 
         load_s = wait_for_health(args.port, proc, timeout_s=args.startup_timeout)
         result["startup_time_s"] = load_s
         gpus_after_load = query_all_gpus_vram_mib()
         result["vram_by_gpu_after_load"] = gpus_after_load
+        result["process_vram_after_load_mib"] = query_process_vram_mib(proc.pid)
         result["vram_after_load"] = (
             {
                 "used_mib": gpus_after_load[0]["used_mib"],
@@ -707,7 +846,17 @@ def main() -> int:
             if gpus_after_load
             else {"error": "nvidia-smi unavailable"}
         )
-        print(f"Server ready in {load_s}s; VRAM={result['vram_after_load']}", flush=True)
+        print(
+            f"Server ready in {load_s}s; VRAM={result['vram_after_load']} proc_vram={result['process_vram_after_load_mib']} MiB",
+            flush=True,
+        )
+        if args.mode == "probe_memory":
+            sampler.sample_once()
+            result["status"] = "ok"
+            result["error_category"] = "none"
+            result["exit_code"] = 0
+            # Skip chat requests; let finally stop server and parse fit_breakdown.
+            raise StopIteration()
         sampler.set_stage("prefill_decode")
 
         if file_prompt is not None:
@@ -726,16 +875,26 @@ def main() -> int:
                     f"Measured {run['prompt_tokens']} input tokens, expected at least {args.min_prompt_tokens}"
                 )
         elif args.mode == "protocol":
-            spec = PROTOCOL_SCENARIOS[args.scenario]
+            spec = dict(PROTOCOL_SCENARIOS[args.scenario])
+            if args.custom_input_tokens > 0:
+                spec["target_input_tokens"] = args.custom_input_tokens
+            if args.output_tokens > 0:
+                spec["output_tokens"] = args.output_tokens
             result["scenario_spec"] = spec
             result["warmup_runs"] = []
             result["measured_runs"] = []
             result["seed"] = args.seed
             result["disable_prefix_reuse"] = args.disable_prefix_reuse
+            expected = args.expect_answer if args.expect_answer else None
 
             for w in range(args.warmup):
                 tag = f"cold_w{w+1}_{args.tag}" if args.disable_prefix_reuse else ""
-                prompt = build_protocol_prompt(spec["target_input_tokens"], run_tag=tag)
+                prompt = build_protocol_prompt(
+                    spec["target_input_tokens"],
+                    run_tag=tag,
+                    calibration_fact=args.calibration_fact,
+                    question_override=args.question,
+                )
                 r = run_chat_request(
                     args.port,
                     f"warmup_{w+1}_{args.scenario}",
@@ -744,6 +903,7 @@ def main() -> int:
                     temperature=0.0,
                     seed=args.seed,
                     cache_prompt=False if args.disable_prefix_reuse else None,
+                    needle_expected=expected,
                     timeout_s=args.request_timeout,
                 )
                 r["phase"] = "warmup_cold" if w == 0 else "warmup"
@@ -752,7 +912,12 @@ def main() -> int:
 
             for i in range(args.repeats):
                 tag = f"m{i+1}_{args.tag}_{time.time_ns()}" if args.disable_prefix_reuse else ""
-                prompt = build_protocol_prompt(spec["target_input_tokens"], run_tag=tag)
+                prompt = build_protocol_prompt(
+                    spec["target_input_tokens"],
+                    run_tag=tag,
+                    calibration_fact=args.calibration_fact,
+                    question_override=args.question,
+                )
                 r = run_chat_request(
                     args.port,
                     f"run{i+1}_{args.scenario}",
@@ -761,6 +926,7 @@ def main() -> int:
                     temperature=0.0,
                     seed=args.seed,
                     cache_prompt=False if args.disable_prefix_reuse else None,
+                    needle_expected=expected,
                     timeout_s=args.request_timeout,
                 )
                 r["phase"] = "measured"
@@ -817,6 +983,8 @@ def main() -> int:
         result["status"] = "ok"
         result["error_category"] = "none"
         result["exit_code"] = 0
+    except StopIteration:
+        pass
     except Exception as e:
         caught_exc = e
     finally:
